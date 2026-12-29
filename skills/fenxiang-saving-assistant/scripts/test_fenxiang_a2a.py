@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import urllib.error
@@ -288,7 +289,7 @@ class MiniMaxReview119Tests(unittest.TestCase):
     def test_mcp_cli_subprocess_cp1252_outputs_chinese_success(self):
         code = (
             "import sys\n"
-            "sys.path.insert(0, %r)\n"
+            "sys.path[:0] = [%r, %r]\n"
             "sys.stdout.reconfigure(encoding='cp1252')\n"
             "sys.stderr.reconfigure(encoding='cp1252')\n"
             "import fenxiang_mcp as m\n"
@@ -298,7 +299,7 @@ class MiniMaxReview119Tests(unittest.TestCase):
             "m.build_client = lambda args: FakeC()\n"
             "sys.argv = ['fenxiang_mcp.py', 'compare_by_name', '{}']\n"
             "raise SystemExit(m.main())\n"
-        ) % SCRIPT_DIR
+        ) % (SCRIPT_DIR, str(Path(mcp.__file__).resolve().parent))
         env = dict(os.environ, PYTHONIOENCODING="cp1252", LC_ALL="C")
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=20, env=env)
         self.assertEqual(proc.returncode, 0, proc.stderr[:200])
@@ -307,7 +308,7 @@ class MiniMaxReview119Tests(unittest.TestCase):
     def test_verify_cli_subprocess_cp1252_outputs_chinese_pass_and_info(self):
         code = (
             "import sys\n"
-            "sys.path.insert(0, %r)\n"
+            "sys.path[:0] = [%r, %r]\n"
             "sys.stdout.reconfigure(encoding='cp1252')\n"
             "sys.stderr.reconfigure(encoding='cp1252')\n"
             "import verify as v\n"
@@ -331,7 +332,7 @@ class MiniMaxReview119Tests(unittest.TestCase):
             "v.build_client = lambda args: FakeClient()\n"
             "sys.argv = ['verify.py']\n"
             "raise SystemExit(v.main())\n"
-        ) % SCRIPT_DIR
+        ) % (SCRIPT_DIR, str(Path(vfy.__file__).resolve().parent))
         env = dict(os.environ, PYTHONIOENCODING="cp1252", LC_ALL="C")
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=20, env=env)
         self.assertEqual(proc.returncode, 0, (proc.stdout + proc.stderr)[:500])
@@ -422,6 +423,192 @@ class MiniMaxReview119Tests(unittest.TestCase):
         ]}, None))
         self.assertTrue(vfy.waimai_coupon_ok(None,
             "美团外卖红包领取失败，请稍后重试；京东外卖 [领红包](https://u.jd.com/abc)"))
+
+
+class _FakeShutdownSocket:
+    """模拟底层 socket：shutdown/close 唤醒阻塞中的 readinto（用于构造真实 BufferedReader 锁竞争场景）。"""
+
+    def __init__(self):
+        self.wakeup = threading.Event()
+        self.shutdown_called = False
+
+    def shutdown(self, how):
+        self.shutdown_called = True
+        self.wakeup.set()
+
+    def close(self):
+        self.wakeup.set()
+
+
+class _HalfLineStallRawIO(io.RawIOBase):
+    """首次返回非终结字节块（可为空表示直接停顿），随后在服务端半行中途停顿直到底层 socket 被 shutdown。"""
+
+    def __init__(self, sock, first_chunk):
+        self._sock = sock
+        self._first_chunk = first_chunk
+        self._sent_first = False
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        if not self._sent_first and self._first_chunk:
+            self._sent_first = True
+            data = self._first_chunk[: len(b)]
+            b[: len(data)] = data
+            return len(data)
+        self._sent_first = True
+        self._sock.wakeup.wait(timeout=15.0)
+        return 0
+
+
+class _BufferedHTTPResponseLike:
+    """真实 io.BufferedReader 包装并带读取锁的响应：读线程持锁阻塞时 close() 必须等同一读锁。"""
+
+    def __init__(self, raw_io):
+        self.buffered = io.BufferedReader(raw_io, buffer_size=64)
+        self.fp = self.buffered
+        self._io_lock = threading.RLock()
+        self.headers = {"Content-Type": "text/event-stream"}
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        with self._io_lock:
+            line = self.buffered.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+    def read(self, n=-1):
+        with self._io_lock:
+            return self.buffered.read()
+
+    def close(self):
+        with self._io_lock:
+            self.buffered.close()
+
+
+class MiniMaxReview1110Tests(unittest.TestCase):
+    def test_sse_timeout_does_not_deadlock_on_buffered_reader_close_lock(self):
+        first_frame = b'data: {"jsonrpc":"2.0","result":{"kind":"artifact-update","artifact":{"artifactId":"a1","parts":[{"text":"chunk1"}]}}}\n\n'
+        ctrl_sock = _FakeShutdownSocket()
+        ctrl_resp = _BufferedHTTPResponseLike(_HalfLineStallRawIO(ctrl_sock, first_frame))
+
+        # 有效性对照：证明后台读取持锁阻塞时，直接同步 close() 确实会卡在同一读锁上（单独起对照实例）
+        ctrl_reader = threading.Thread(target=lambda: [x for x in ctrl_resp], daemon=True)
+        ctrl_reader.start()
+        time.sleep(0.3)
+        close_done = threading.Event()
+
+        def _sync_close():
+            ctrl_resp.close()
+            close_done.set()
+
+        threading.Thread(target=_sync_close, daemon=True).start()
+        self.assertFalse(close_done.wait(timeout=0.4), "对照失败：读线程持锁阻塞时直接 close() 应当被锁住")
+        ctrl_sock.shutdown(0)
+        self.assertTrue(close_done.wait(timeout=2.0), "对照清理：中止底层读取后 close 应恢复")
+
+        # 实验组：全新实例跑 parse_sse_response 超时预算，验证先中止底层 socket 再限时 close、主线程不卡锁
+        sock = _FakeShutdownSocket()
+        resp = _BufferedHTTPResponseLike(_HalfLineStallRawIO(sock, first_frame))
+        start = time.monotonic()
+        with self.assertRaises(a2a.A2AError) as cm:
+            a2a.parse_sse_response(resp, time.monotonic() + 0.6)
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 2.5, "超时退出耗时 %.2fs 超出预算，疑似在 response.close() 上死等锁" % elapsed)
+        self.assertIn("预算", str(cm.exception))
+        self.assertTrue(sock.shutdown_called, "超时时必须中止底层 socket 阻塞读取")
+
+    def test_non_stream_timeout_aborts_blocked_read_without_close_deadlock(self):
+        first_frame = b""  # 非流式一开场就半行停顿
+        sock = _FakeShutdownSocket()
+        resp = _BufferedHTTPResponseLike(_HalfLineStallRawIO(sock, first_frame))
+        resp.headers = {"Content-Type": "application/json"}
+
+        with mock.patch.dict(os.environ, {"FENXIANG_A2A_API_KEY": "dummy-offline-key"}):
+            with mock.patch.object(a2a, "http_opener", return_value=SimpleNamespace(open=lambda req, timeout=None: resp)):
+                start = time.monotonic()
+                with self.assertRaises(a2a.A2AError) as cm:
+                    a2a.ask_a2a("测试非流式超时", timeout=0.8)
+                elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 2.5, "非流式超时退出耗时 %.2fs 超出预算，疑似在 close 上卡锁" % elapsed)
+        self.assertIn("预算", str(cm.exception))
+        self.assertTrue(sock.shutdown_called)
+
+    def test_mcp_cli_json_file_stdin_and_ps51_quoting(self):
+        runner = (
+            "import sys, json\n"
+            "sys.path[:0] = [%r, %r]\n"
+            "import fenxiang_mcp as m\n"
+            "m.McpClient.call_tool = lambda self, tool, args: ('ARGS=' + json.dumps(args, ensure_ascii=False, sort_keys=True), None, None)\n"
+            "sys.exit(m.main())\n"
+        ) % (SCRIPT_DIR, str(Path(mcp.__file__).resolve().parent))
+
+        def run_cli(extra_args, stdin_bytes=None):
+            proc = subprocess.run(
+                [sys.executable, "-c", runner] + extra_args,
+                input=stdin_bytes,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=20,
+            )
+            out = proc.stdout.decode("utf-8", errors="replace")
+            err = proc.stderr.decode("utf-8", errors="replace")
+            return proc.returncode, out, err
+
+        # 1) Windows PowerShell 5.1 剥离双引号后的错误 argv（{goodsUrl:...}）必须明确报错退出 1
+        rc, out, err = run_cli(["buy_advice", "{goodsUrl:https://example.com/1}"])
+        self.assertEqual(rc, 1)
+        self.assertIn("不是合法 UTF-8 JSON", err)
+        self.assertIn("--json-file", err)
+
+        # 2) PowerShell 5.1 用 '{\"k\":\"v\"}' 经原生命令行解析后还原出的合法 JSON argv 正常通过
+        rc2, out2, _ = run_cli(["compare_by_name", '{"productName":"iPhone 17 Pro 256G"}'])
+        self.assertEqual(rc2, 0)
+        self.assertIn('"productName": "iPhone 17 Pro 256G"', out2)
+
+        # 3) --json-file 支持 UTF-8 BOM（模拟 PS 5.1 Set-Content -Encoding UTF8 写出的 BOM 文件）与中文
+        import tempfile
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".json") as tf:
+            tf.write(b'\xef\xbb\xbf{"productName":"\xe4\xb8\xad\xe6\x96\x87\xe5\x9e\x8b\xe5\x8f\xb7 512G"}')
+            tmp_path = tf.name
+        try:
+            rc3, out3, err3 = run_cli(["compare_by_name", "--json-file", tmp_path])
+        finally:
+            os.unlink(tmp_path)
+        self.assertEqual(rc3, 0, err3)
+        self.assertIn("中文型号 512G", out3)
+
+        # 4) --json-stdin 直接读 UTF-8 字节流（中文 JSON 不经过控制台代码页转换）
+        stdin_json = '{"goodsUrl":"https://item.jd.com/123.html","note":"中文备注"}'.encode("utf-8")
+        rc4, out4, err4 = run_cli(["buy_advice", "--json-stdin"], stdin_bytes=stdin_json)
+        self.assertEqual(rc4, 0, err4)
+        self.assertIn("中文备注", out4)
+        self.assertIn("https://item.jd.com/123.html", out4)
+
+        # 5) 互斥与非对象 JSON 校验
+        rc5, _, err5 = run_cli(["buy_advice", "{}", "--json-stdin"], stdin_bytes=b"{}")
+        self.assertEqual(rc5, 1)
+        self.assertIn("只能任选一种", err5)
+        rc6, _, err6 = run_cli(["buy_advice", "--json-stdin"], stdin_bytes=b"[1,2]")
+        self.assertEqual(rc6, 1)
+        self.assertIn("必须是 JSON 对象", err6)
+
+    def test_skill_doc_powershell51_guidance_and_version(self):
+        candidates = [
+            Path(SCRIPT_DIR).resolve().parent / "SKILL.md",
+            Path(__file__).resolve().parents[2] / "skill" / "SKILL.md",
+        ]
+        skill_md_path = next((p for p in candidates if p.is_file()), None)
+        self.assertIsNotNone(skill_md_path, "未找到 SKILL.md")
+        text = skill_md_path.read_text(encoding="utf-8")
+        self.assertIn("--json-file", text)
+        self.assertIn("--json-stdin", text)
+        self.assertIn('PS 5.1', text.replace("PowerShell 5.1", "PS 5.1"))
+        self.assertIn('\\"productName\\"', text)
 
 
 if __name__ == "__main__":

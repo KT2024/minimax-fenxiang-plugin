@@ -24,6 +24,7 @@ import argparse
 import json
 import os
 import queue as queue_mod
+import socket
 import ssl
 import sys
 import threading
@@ -39,7 +40,7 @@ DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 300
 MAX_SSE_LINES = 20000
 MAX_STDIN_LINE_BYTES = 8 * 1024 * 1024
-SKILL_VERSION = "1.1.9"
+SKILL_VERSION = "1.1.10"
 SERVER_NAME = "fenxiang-a2a"
 APPLY_URL = "https://ai.fenxianglife.com"
 TRUSTED_DOMAIN = "fenxianglife.com"
@@ -230,6 +231,63 @@ def fetch_agent_card(timeout=30):
         raise A2AError("获取 A2A Agent Card 失败：%s" % type(exc).__name__)
 
 
+def _find_underlying_socket(response):
+    cur = response
+    seen = set()
+    for _ in range(10):
+        if cur is None or id(cur) in seen:
+            return None
+        seen.add(id(cur))
+        if isinstance(cur, socket.socket) or (hasattr(cur, "shutdown") and hasattr(cur, "close")):
+            return cur
+        nxt = None
+        for attr in ("_sock", "raw", "fp"):
+            cand = getattr(cur, attr, None)
+            if cand is not None and cand is not cur:
+                nxt = cand
+                break
+        cur = nxt
+    return None
+
+
+def _abort_response_blocking_io(response):
+    """超时或提前中断时关闭底层 socket 唤醒阻塞 recv（不拿 BufferedReader 锁），避免 close 死锁。"""
+    sock = _find_underlying_socket(response)
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except Exception:
+        pass
+    try:
+        sock.close()
+    except Exception:
+        pass
+
+
+def _close_response_bounded(response, threads=(), budget=1.0):
+    """关闭阶段纳入硬预算：close 放守护线程执行，主线程只限时 join，绝不因 BufferedReader 锁卡死。"""
+    limit = min(2.0, max(0.05, float(budget)))
+    close_deadline = time.monotonic() + limit
+
+    def _do_close():
+        try:
+            response.close()
+        except Exception:
+            pass
+
+    closer = threading.Thread(target=_do_close, daemon=True)
+    closer.start()
+    for th in list(threads) + [closer]:
+        remaining = close_deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            th.join(timeout=remaining)
+        except Exception:
+            pass
+
+
 def _sse_line_reader(response, q):
     try:
         for raw in response:
@@ -377,11 +435,9 @@ def parse_sse_response(response, deadline, fallback_context_id=None):
                         non_completed_terminal = state or "unknown"
                     break
     finally:
-        try:
-            response.close()
-        except Exception:
-            pass
-        reader.join(timeout=1.0)
+        if reader.is_alive():
+            _abort_response_blocking_io(response)
+        _close_response_bounded(response, threads=(reader,), budget=1.0)
 
     if truncated:
         raise A2AError("A2A 流式响应因超过总时间预算或行数上限被截断，未确认完成。")
@@ -414,6 +470,7 @@ def _read_body_with_deadline(response, deadline, max_bytes=16 * 1024 * 1024):
     try:
         item = q.get(timeout=remaining)
     except queue_mod.Empty:
+        _abort_response_blocking_io(response)
         raise A2AError("A2A 非流式响应正文读取超出总时间预算（超时截断）")
     if isinstance(item, BaseException):
         raise A2AError("A2A 非流式响应正文读取失败（异常类型 %s）" % type(item).__name__)
@@ -460,7 +517,8 @@ def ask_a2a(query, context_id=None, api_key=None, timeout=DEFAULT_TIMEOUT, url=N
     )
     deadline = time.monotonic() + timeout
     try:
-        with http_opener().open(request, timeout=max(0.05, deadline - time.monotonic())) as response:
+        response = http_opener().open(request, timeout=max(0.05, deadline - time.monotonic()))
+        try:
             if time.monotonic() > deadline:
                 raise A2AError("A2A 响应头返回时已超出总时间预算（超时截断）")
             content_type = response.headers.get("Content-Type", "")
@@ -468,6 +526,8 @@ def ask_a2a(query, context_id=None, api_key=None, timeout=DEFAULT_TIMEOUT, url=N
                 raw = _read_body_with_deadline(response, deadline)
                 return parse_task_payload(json.loads(raw), explicit_context_id)
             return parse_sse_response(response, deadline, explicit_context_id)
+        finally:
+            _close_response_bounded(response, budget=1.0)
     except urllib.error.HTTPError as exc:
         if exc.code == 401 or exc.code == 403:
             raise A2AError("A2A 鉴权失败（HTTP %s）：API Key 无效或未开通 A2A 权限，请到 %s 核对。" % (exc.code, APPLY_URL))

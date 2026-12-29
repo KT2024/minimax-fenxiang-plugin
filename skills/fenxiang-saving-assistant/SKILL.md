@@ -189,6 +189,12 @@ python3 scripts/verify.py        # 全链路自检：先搜索拿到在售链接
 ```
 
 - 解释器按环境选择：优先 `python3`；Windows 上若 `python3` 不在 PATH，把命令开头的 `python3` 换成 `py -3` 或 `python`（如 `py -3 scripts/fenxiang_mcp.py tools/list`）。Windows Python 默认用系统信任库、通常无需设 `SSL_CERT_FILE`。
+- **Windows PowerShell 5.1 传 JSON 参数必须防止内层双引号被剥离**：PowerShell 5.1 调用原生 `python` / `py` 时会吃掉参数中未转义的 `"`，直接照搬上面的单引号写法（如 `'{"productName":"iPhone 17 Pro 256G"}'`）会变成 `{productName:iPhone 17 Pro 256G}`，导致脚本 JSON 解析失败退出。在 Windows PowerShell 5.1 下按以下两种方式之一执行：
+  - **首选：文件传参（零引号转义、不受控制台编码影响）**：先把参数 JSON 写入 UTF-8 文件，再用 `--json-file` 调用（脚本兼容 UTF-8 BOM）：
+    `Set-Content -Path "$env:TEMP\fx-args.json" -Value '{"productName":"iPhone 17 Pro 256G"}' -Encoding UTF8`
+    `py -3 scripts/fenxiang_mcp.py compare_by_name --json-file "$env:TEMP\fx-args.json"`
+    （用完后删除该临时 JSON 文件；脚本目录路径按所在技能目录调整。）
+  - **备选：内联正确转义**：在 PowerShell 5.1 中把内层每个 `"` 写成 `\"` 并用单引号包裹，例如 `py -3 scripts/fenxiang_mcp.py compare_by_name '{\"productName\":\"iPhone 17 Pro 256G\"}'`（`\"` 经 Windows 原生命令行解析后保留为 `"`）。注意 PowerShell 不支持 `<` 输入重定向，勿写 `< args.json`；若改用 `--json-stdin` 从标准输入读 JSON，PowerShell 5.1 管道需先执行 `$OutputEncoding = New-Object System.Text.UTF8Encoding $false` 再用 `Get-Content -Raw -Encoding UTF8 args.json | py -3 scripts/fenxiang_mcp.py compare_by_name --json-stdin` 传入。
 - 脚本和 MCP 用同一个公开端点，脚本返回的就是真实服务结果；脚本成功时不要再说数据服务未连通。
 - 默认地址 `https://api.fenxianglife.com/njia/mcp`，可用 `FENXIANG_MCP_URL` 或 `--url` 覆盖（仅支持 HTTPS；API Key 只会发送到 `fenxianglife.com` 域名的地址）。
 - 不带 API Key 也能调用，但同一 IP 每分钟最多 60 次（非官方渠道每天另有上限）；不带 Key 和测试 Key 都只返回 Markdown 结论（历史价只给 4 项结论，比价最多当前店加 3 家）；有 Key 时用 `FENXIANG_MCP_API_KEY` 或 `--api-key-file` 传入（Key 在 https://ai.fenxianglife.com 申请），不要写进 Skill 或对话。

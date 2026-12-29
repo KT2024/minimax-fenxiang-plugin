@@ -31,7 +31,7 @@ DEFAULT_URL = "https://api.fenxianglife.com/njia/mcp"
 # 渠道包打包时由 build.py 写入（需求 CALL-20）：WorkBuddy、豆包的包分别是 workbuddy、doubao，GitHub 的为空；
 # 也可以用环境变量 FENXIANG_MCP_CHANNEL 指定。请求地址带上 ?channel=，服务端才认得出官方渠道
 DEFAULT_CHANNEL = ""
-SKILL_VERSION = "1.1.9"
+SKILL_VERSION = "1.1.10"
 USER_AGENT = "fenxiang-saving-assistant-skill/" + SKILL_VERSION
 APPLY_URL = "https://ai.fenxianglife.com"
 TOOLS = (
@@ -252,11 +252,44 @@ def configure_utf8_stdio():
                 pass
 
 
+def load_tool_arguments(args):
+    """从位置参数、--json-file（兼容 UTF-8 BOM）或 --json-stdin 读取工具参数 JSON 对象，三种方式互斥。"""
+    has_file = bool(args.json_file)
+    has_stdin = bool(args.json_stdin)
+    if (1 if args.arguments is not None else 0) + (1 if has_file else 0) + (1 if has_stdin else 0) > 1:
+        raise McpError("位置参数 JSON、--json-file 与 --json-stdin 三种传参方式只能任选一种")
+
+    try:
+        if has_file:
+            with open(os.path.expanduser(args.json_file), "r", encoding="utf-8-sig") as handle:
+                raw = handle.read()
+        elif has_stdin:
+            stream = sys.stdin
+            if hasattr(stream, "buffer"):
+                raw = stream.buffer.read().decode("utf-8")
+            else:
+                raw = stream.read()
+        else:
+            raw = args.arguments if args.arguments is not None else "{}"
+        arguments = json.loads(raw)
+    except (ValueError, OSError) as error:
+        raise McpError(
+            "工具参数不是合法 UTF-8 JSON（Windows PowerShell 5.1 内联 JSON 易被剥离双引号，建议改用 --json-file 或 --json-stdin）: %s"
+            % type(error).__name__
+        ) from error
+
+    if not isinstance(arguments, dict):
+        raise McpError("工具参数 JSON 必须是 JSON 对象（如 {\"productName\":\"iPhone 17 Pro 256G\"}）")
+    return arguments
+
+
 def main():
     configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="粉象 MCP HTTP 客户端")
     parser.add_argument("tool", help=" / ".join(TOOLS) + " / tools/list / prompts/list / initialize")
-    parser.add_argument("arguments", nargs="?", default="{}", help="工具参数 JSON，默认 {}")
+    parser.add_argument("arguments", nargs="?", default=None, help="工具参数 JSON（默认 {}；Windows PowerShell 5.1 推荐改用 --json-file 或 --json-stdin）")
+    parser.add_argument("--json-file", help="从 UTF-8 JSON 文件读取工具参数（兼容 UTF-8 BOM，避免命令行引号转义）")
+    parser.add_argument("--json-stdin", action="store_true", help="从标准输入读取 UTF-8 JSON 工具参数（避免命令行引号转义）")
     parser.add_argument("--url", help="MCP 地址，默认 FENXIANG_MCP_URL 或生产地址")
     parser.add_argument("--api-key-file", help="只包含 API Key 的文件")
     parser.add_argument("--timeout", type=int, default=120)
@@ -283,10 +316,7 @@ def main():
             print(result.get("instructions") or "")
             return 0
 
-        try:
-            arguments = json.loads(args.arguments)
-        except json.JSONDecodeError as error:
-            raise McpError("工具参数不是合法 JSON: %s" % error) from error
+        arguments = load_tool_arguments(args)
         text, parsed, structured = client.call_tool(args.tool, arguments)
         if args.pretty and parsed is not None:
             print(json.dumps(parsed, ensure_ascii=False, indent=2))
