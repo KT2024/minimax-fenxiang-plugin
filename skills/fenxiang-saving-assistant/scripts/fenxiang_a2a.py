@@ -21,6 +21,7 @@ CLI 用法：
 """
 
 import argparse
+import contextlib
 import json
 import os
 import queue as queue_mod
@@ -33,6 +34,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
+
+try:
+    import fx_client_common as fx_common
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "skill" / "scripts"))
+    import fx_client_common as fx_common
 
 DEFAULT_ENDPOINT = "https://api.fenxianglife.com/njia/open/a2a"
 DEFAULT_CARD_URL = "https://api.fenxianglife.com/njia/open/a2a/.well-known/agent.json"
@@ -40,7 +48,8 @@ DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 300
 MAX_SSE_LINES = 20000
 MAX_STDIN_LINE_BYTES = 8 * 1024 * 1024
-SKILL_VERSION = "1.1.10"
+MAX_A2A_STREAM_BYTES = 16 * 1024 * 1024
+SKILL_VERSION = "1.1.11"
 SERVER_NAME = "fenxiang-a2a"
 APPLY_URL = "https://ai.fenxianglife.com"
 TRUSTED_DOMAIN = "fenxianglife.com"
@@ -59,36 +68,20 @@ def ssl_context():
     return ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
 
 
-def _hostname(url):
-    return (urllib.parse.urlparse(url or "").hostname or "").lower().rstrip(".")
-
-
 def is_https_url(url):
-    return urllib.parse.urlparse(url or "").scheme == "https"
+    return fx_common.is_https_url(url)
 
 
 def is_trusted_url(url):
-    """凭据只允许发往 fenxianglife.com 及其子域名的 HTTPS 地址。"""
-    host = _hostname(url)
-    return is_https_url(url) and (host == TRUSTED_DOMAIN or host.endswith("." + TRUSTED_DOMAIN))
+    """凭据只允许发往 fenxianglife.com 及其子域名的 HTTPS 地址（复用公共规则）。"""
+    return fx_common.is_trusted_url(url)
 
 
-class _TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """只跟随受信 HTTPS 重定向；跨主机重定向额外剥离凭据请求头。"""
+class _TrustedRedirectHandler(fx_common.CredSafeRedirectHandler):
+    """A2A 强制仅受信 HTTPS 重定向，跨主机剥离凭据头（复用公共重定向策略）。"""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not is_trusted_url(newurl):
-            raise urllib.error.HTTPError(newurl, code, "redirect to untrusted origin blocked", headers, fp)
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None and _hostname(newurl) != _hostname(req.full_url):
-            for hdr in list(new_req.headers.keys()) + list(new_req.unredirected_hdrs.keys()):
-                if hdr.lower() in ("x-api-key", "authorization"):
-                    new_req.headers.pop(hdr, None)
-                    new_req.unredirected_hdrs.pop(hdr, None)
-        return new_req
-
-
-_OPENER = None
+    def __init__(self):
+        super().__init__(allow_custom_https=False)
 
 
 def http_opener():
@@ -110,18 +103,17 @@ def card_url():
 
 
 def validate_api_key(key):
-    if not key:
-        return ""
-    value = str(key).strip()
-    if not value:
-        return ""
-    if any(ch.isspace() or not (33 <= ord(ch) <= 126) for ch in value):
-        raise A2AError("API Key 含非法字符（不允许空白、换行、控制或非 ASCII 字符）；为安全起见不回显 Key 内容")
-    return value
+    """纯字符校验（首尾空白在读取边界处理）。"""
+    try:
+        return fx_common.validate_api_key_chars(key)
+    except fx_common.ClientKeyError as error:
+        raise A2AError(str(error)) from error
 
 
 def resolve_api_key(explicit_key=None):
-    return validate_api_key(explicit_key if explicit_key is not None else os.environ.get("FENXIANG_A2A_API_KEY", ""))
+    """读取边界统一 strip 并校验一次凭据，调用方直接使用其返回值不重复校验。"""
+    raw = explicit_key if explicit_key is not None else os.environ.get("FENXIANG_A2A_API_KEY", "")
+    return validate_api_key(str(raw or "").strip())
 
 
 def missing_key_message():
@@ -184,8 +176,22 @@ def _is_direct_message(result):
     return "parts" in result and "status" not in result and result.get("kind") not in ("task", "artifact-update", "status-update")
 
 
+def extract_context_id(result, current=""):
+    """只提取响应中服务端确认的 contextId（顶层或内嵌 task/message/status.message），无则保留已确认值或空串。"""
+    if not isinstance(result, dict):
+        return current or ""
+    nested_task = result.get("task") if isinstance(result.get("task"), dict) else {}
+    nested_msg = result.get("message") if isinstance(result.get("message"), dict) else {}
+    status = result.get("status") if isinstance(result.get("status"), dict) else {}
+    st_msg = status.get("message") if isinstance(status.get("message"), dict) else {}
+    for cand in (result.get("contextId"), nested_task.get("contextId"), nested_msg.get("contextId"), st_msg.get("contextId")):
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return current or ""
+
+
 def parse_task_payload(payload, fallback_context_id=None):
-    """解析非流式 JSON，返回 (text, context_id)。直接 Message 成功；Task 必须 completed，失败/未完成抛 A2AError。"""
+    """解析非流式 JSON；contextId 只取服务端确认值（fallback 仅用于调用方沿用的上一轮服务端确认 ID）。"""
     if isinstance(payload, dict) and payload.get("error"):
         err = payload["error"]
         raise A2AError(str(err.get("message", err)) if isinstance(err, dict) else str(err))
@@ -198,22 +204,22 @@ def parse_task_payload(payload, fallback_context_id=None):
         err = result["error"]
         raise A2AError(str(err.get("message", err)) if isinstance(err, dict) else str(err))
 
-    context_id = result.get("contextId")
+    context_id = extract_context_id(result, "")
+    confirmed_fallback = str(fallback_context_id).strip() if fallback_context_id else ""
     if _is_direct_message(result):
         text = part_text(result.get("parts")).strip()
         if not text:
             raise A2AError("A2A 直接 Message 响应未包含文本 parts")
-        return text, (context_id or fallback_context_id)
+        return text, (context_id or confirmed_fallback)
 
     status = result.get("status") if isinstance(result.get("status"), dict) else {}
     fail_if_failed_state(status.get("state"), status)
-    joined, nested_ctx, state = extract_task_text(result)
-    context_id = context_id or nested_ctx
+    joined, _, state = extract_task_text(result)
     if state != "completed":
         raise A2AError("A2A 任务尚未完成（当前状态 %s），本次不返回阶段性正文作为最终结果" % (state or "unknown"))
     if not joined:
         raise A2AError("A2A 任务状态 completed，但未返回文本内容")
-    return joined, (context_id or fallback_context_id)
+    return joined, (context_id or confirmed_fallback)
 
 
 def fetch_agent_card(timeout=30):
@@ -231,79 +237,6 @@ def fetch_agent_card(timeout=30):
         raise A2AError("获取 A2A Agent Card 失败：%s" % type(exc).__name__)
 
 
-def _find_underlying_socket(response):
-    cur = response
-    seen = set()
-    for _ in range(10):
-        if cur is None or id(cur) in seen:
-            return None
-        seen.add(id(cur))
-        if isinstance(cur, socket.socket) or (hasattr(cur, "shutdown") and hasattr(cur, "close")):
-            return cur
-        nxt = None
-        for attr in ("_sock", "raw", "fp"):
-            cand = getattr(cur, attr, None)
-            if cand is not None and cand is not cur:
-                nxt = cand
-                break
-        cur = nxt
-    return None
-
-
-def _abort_response_blocking_io(response):
-    """超时或提前中断时关闭底层 socket 唤醒阻塞 recv（不拿 BufferedReader 锁），避免 close 死锁。"""
-    sock = _find_underlying_socket(response)
-    if sock is None:
-        return
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except Exception:
-        pass
-    try:
-        sock.close()
-    except Exception:
-        pass
-
-
-def _close_response_bounded(response, threads=(), budget=1.0):
-    """关闭阶段纳入硬预算：close 放守护线程执行，主线程只限时 join，绝不因 BufferedReader 锁卡死。"""
-    limit = min(2.0, max(0.05, float(budget)))
-    close_deadline = time.monotonic() + limit
-
-    def _do_close():
-        try:
-            response.close()
-        except Exception:
-            pass
-
-    closer = threading.Thread(target=_do_close, daemon=True)
-    closer.start()
-    for th in list(threads) + [closer]:
-        remaining = close_deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        try:
-            th.join(timeout=remaining)
-        except Exception:
-            pass
-
-
-def _sse_line_reader(response, q):
-    try:
-        for raw in response:
-            try:
-                q.put(raw, timeout=5)
-            except queue_mod.Full:
-                break
-    except Exception:
-        pass
-    finally:
-        try:
-            q.put(None, timeout=1)
-        except Exception:
-            pass
-
-
 def _merge_artifact(artifacts_map, artifact_id, piece, append_flag):
     key = str(artifact_id) if artifact_id else "__default__"
     if append_flag is True:
@@ -312,175 +245,118 @@ def _merge_artifact(artifacts_map, artifact_id, piece, append_flag):
         artifacts_map[key] = piece
 
 
+def _apply_sse_result(result, acc):
+    if not isinstance(result, dict):
+        return
+    acc["context_id"] = extract_context_id(result, acc["context_id"])
+    kind = result.get("kind")
+    if kind == "message":
+        t = part_text(result.get("parts")).strip()
+        if t:
+            acc["message_texts"].append(t)
+        acc["task_completed"] = True
+        acc["done"] = True
+        return
+    if kind == "task":
+        status = result.get("status") if isinstance(result.get("status"), dict) else {}
+        state = status.get("state")
+        fail_if_failed_state(state, status)
+        if state in ("input-required", "auth-required"):
+            raise A2AError("A2A 任务中断需补充输入或授权（状态 %s），不返回部分产物作为最终答案" % state)
+        for art in result.get("artifacts") or []:
+            if isinstance(art, dict):
+                _merge_artifact(acc["artifacts_map"], art.get("artifactId"), part_text(art.get("parts")), False)
+        task_text, _, _ = extract_task_text(result)
+        if task_text:
+            acc["fallback_texts"].append(task_text)
+        if state == "completed":
+            acc["task_completed"] = True
+        if result.get("final") is True:
+            if state != "completed" and not acc["task_completed"]:
+                acc["non_completed_terminal"] = state or "unknown"
+            acc["done"] = True
+        return
+    if kind == "artifact-update":
+        artifact = result.get("artifact") if isinstance(result.get("artifact"), dict) else {}
+        aid = artifact.get("artifactId") or result.get("artifactId")
+        append_flag = result.get("append")
+        if append_flag is None:
+            append_flag = artifact.get("append")
+        _merge_artifact(acc["artifacts_map"], aid, part_text(artifact.get("parts")), append_flag)
+        if result.get("final") is True:
+            if result.get("lastChunk") is False:
+                raise A2AError("产物明确未结束（lastChunk=false）却收到 final=true 冲突标志，拒绝作为成功终态")
+            acc["artifact_final"] = True
+            acc["done"] = True
+        return
+    if kind == "status-update":
+        status = result.get("status") if isinstance(result.get("status"), dict) else {}
+        st = status.get("state")
+        fail_if_failed_state(st, status)
+        if st in ("input-required", "auth-required"):
+            raise A2AError("A2A 任务中断需补充输入或授权（状态 %s），不返回部分产物作为最终答案" % st)
+        if st == "completed":
+            acc["task_completed"] = True
+            t = status_message_text(status)
+            if t:
+                acc["fallback_texts"].append(t)
+        if result.get("final") is True:
+            if st != "completed" and not acc["task_completed"]:
+                acc["non_completed_terminal"] = st or "unknown"
+            acc["done"] = True
+
+
 def parse_sse_response(response, deadline, fallback_context_id=None):
-    """消费 SSE 流，返回 (answer, context_id)。
-
-    - 总超时约束每次等待下一行（后台读取线程 + 带剩余预算超时的队列读取），不会卡在单行阻塞读取。
-    - 按 artifactId 与 append 语义合并产物（append=true 追加，否则替换）。
-    - 任务完成与 lastChunk 分离：要求任务 completed / Message / 流显式 final 终止标志，仅凭 lastChunk 不算完成。
-    """
-    q = queue_mod.Queue(maxsize=256)
-    reader = threading.Thread(target=_sse_line_reader, args=(response, q), daemon=True)
-    reader.start()
-
-    artifacts_map = {}
-    context_id = None
-    task_completed = False
-    artifact_final = False
-    non_completed_terminal = None
-    message_texts = []
-    completed_status_texts = []
-    truncated = False
-    lines_seen = 0
-
+    """按 SSE 空行边界聚合事件（多行 data 用换行拼接），本函数所在流读取器对 response 承担唯一一次关闭。"""
+    acc = {
+        "context_id": "", "task_completed": False, "artifact_final": False,
+        "non_completed_terminal": None, "artifacts_map": {},
+        "message_texts": [], "fallback_texts": [], "done": False,
+    }
+    events_seen = 0
     try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                truncated = True
-                break
-            try:
-                raw_line = q.get(timeout=max(0.05, remaining))
-            except queue_mod.Empty:
-                truncated = True
-                break
-            if raw_line is None:
-                break  # EOF（订阅结束本身不代表任务成功）
-
-            line = raw_line.decode("utf-8", errors="replace").strip() if isinstance(raw_line, (bytes, bytearray)) else str(raw_line).strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if not data:
-                continue
-            if data == "[DONE]":
-                break
-
-            lines_seen += 1
-            if lines_seen > MAX_SSE_LINES:
-                truncated = True
-                break
-            try:
-                frame = json.loads(data)
-            except ValueError:
-                continue
-            if not isinstance(frame, dict):
-                continue
-            if frame.get("error"):
-                err = frame["error"]
-                raise A2AError(str(err.get("message", err)) if isinstance(err, dict) else str(err))
-            result = frame.get("result")
-            if not isinstance(result, dict):
-                continue
-
-            if result.get("contextId"):
-                context_id = result["contextId"]
-            kind = result.get("kind")
-
-            if kind == "message":
-                t = part_text(result.get("parts")).strip()
-                if t:
-                    message_texts.append(t)
-                task_completed = True
-                break
-
-            if kind == "task":
-                for art in result.get("artifacts") or []:
-                    if isinstance(art, dict):
-                        _merge_artifact(artifacts_map, art.get("artifactId"), part_text(art.get("parts")), False)
-                status = result.get("status") or {}
-                state = status.get("state")
-                fail_if_failed_state(state, status)
-                if state in ("input-required", "auth-required"):
-                    raise A2AError("A2A 任务中断需补充输入或授权（状态 %s），不返回部分产物作为最终答案" % state)
-                if state == "completed":
-                    task_completed = True
-                    st = status_message_text(status)
-                    if st and not artifacts_map:
-                        completed_status_texts.append(st)
-                    if result.get("final") is True:
+        with contextlib.closing(fx_common.iter_lines_bounded(response, deadline, MAX_A2A_STREAM_BYTES)) as lines:
+            with contextlib.closing(fx_common.iter_sse_data_events(lines)) as events:
+                for data in events:
+                    text = data.strip()
+                    if not text:
+                        continue
+                    if text == "[DONE]":
                         break
-                elif result.get("final") is True:
-                    non_completed_terminal = state or "unknown"
-                    break
+                    events_seen += 1
+                    if events_seen > MAX_SSE_LINES:
+                        raise fx_common.StreamBudgetError("SSE 事件数超过上限被截断")
+                    try:
+                        frame = json.loads(data)
+                    except ValueError as error:
+                        raise A2AError("SSE 业务事件 JSON 解析失败，拒绝交付可能残缺的部分答案") from error
+                    if not isinstance(frame, dict):
+                        raise A2AError("SSE 业务事件不是 JSON 对象，拒绝交付可能残缺的部分答案")
+                    if frame.get("error"):
+                        err = frame["error"]
+                        raise A2AError(str(err.get("message", err)) if isinstance(err, dict) else str(err))
+                    _apply_sse_result(frame.get("result"), acc)
+                    if acc["done"]:
+                        break
+    except fx_common.StreamBudgetError as error:
+        raise A2AError("A2A 流式响应因超过总时间预算被截断，未确认完成") from error
+    except fx_common.StreamProtocolError as error:
+        raise A2AError("A2A 流式响应超字节上限被截断，未确认完成") from error
 
-            elif kind == "artifact-update":
-                artifact = result.get("artifact") or {}
-                aid = artifact.get("artifactId") if isinstance(artifact, dict) else None
-                if not aid:
-                    aid = result.get("artifactId")
-                piece = part_text(artifact.get("parts") if isinstance(artifact, dict) else None)
-                append_flag = result.get("append")
-                if append_flag is None and isinstance(artifact, dict):
-                    append_flag = artifact.get("append")
-                _merge_artifact(artifacts_map, aid, piece, append_flag)
-                # lastChunk 仅产物分片结束不作成功依据；线上最终产物帧 final:true 视为显式正常完成终止
-                if result.get("final") is True:
-                    artifact_final = True
-                    break
-
-            elif kind == "status-update":
-                status = result.get("status") or {}
-                state = status.get("state")
-                fail_if_failed_state(state, status)
-                if state in ("input-required", "auth-required"):
-                    raise A2AError("A2A 任务中断需补充输入或授权（状态 %s），不返回部分产物作为最终答案" % state)
-                if state == "completed":
-                    task_completed = True
-                    t = status_message_text(status)
-                    if t:
-                        completed_status_texts.append(t)
-                if result.get("final") is True:
-                    if state != "completed":
-                        non_completed_terminal = state or "unknown"
-                    break
-    finally:
-        if reader.is_alive():
-            _abort_response_blocking_io(response)
-        _close_response_bounded(response, threads=(reader,), budget=1.0)
-
-    if truncated:
-        raise A2AError("A2A 流式响应因超过总时间预算或行数上限被截断，未确认完成。")
-    if non_completed_terminal:
-        raise A2AError("A2A 流以非完成终态结束（状态 %s），订阅结束不代表任务成功，不返回部分产物" % non_completed_terminal)
-    if not (task_completed or artifact_final):
+    if acc["non_completed_terminal"]:
+        raise A2AError("A2A 流以非完成终态结束（状态 %s），订阅结束不代表任务成功，不返回部分产物" % acc["non_completed_terminal"])
+    if not (acc["task_completed"] or acc["artifact_final"]):
         raise A2AError("A2A 流式响应未确认任务完成即结束（不以订阅结束、lastChunk 或单独 final 标志作为成功依据）")
 
-    answer = ("".join(message_texts).strip() if message_texts
-              else ("".join(artifacts_map.values()).strip() or "".join(completed_status_texts).strip()))
+    merged_text = "".join(acc["artifacts_map"].values()).strip()
+    answer = "".join(acc["message_texts"]).strip() or merged_text or "".join(acc["fallback_texts"]).strip()
     if not answer:
         raise A2AError("A2A 任务完成但未返回文本内容")
-    return answer, (context_id or fallback_context_id)
-
-
-def _read_body_with_deadline(response, deadline, max_bytes=16 * 1024 * 1024):
-    """非流式正文读取受同一单调时钟总预算约束，超时立即返回错误而不阻塞在慢速分段正文上。"""
-    q = queue_mod.Queue(maxsize=1)
-
-    def _worker():
-        try:
-            q.put(response.read(max_bytes), timeout=5)
-        except Exception as exc:
-            q.put(exc, timeout=5)
-
-    threading.Thread(target=_worker, daemon=True).start()
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise A2AError("A2A 非流式正文读取前已超出总时间预算（超时截断）")
-    try:
-        item = q.get(timeout=remaining)
-    except queue_mod.Empty:
-        _abort_response_blocking_io(response)
-        raise A2AError("A2A 非流式响应正文读取超出总时间预算（超时截断）")
-    if isinstance(item, BaseException):
-        raise A2AError("A2A 非流式响应正文读取失败（异常类型 %s）" % type(item).__name__)
-    if time.monotonic() > deadline:
-        raise A2AError("A2A 非流式响应正文读取超出总时间预算（超时截断）")
-    return item.decode("utf-8", errors="replace") if isinstance(item, (bytes, bytearray)) else str(item)
+    return answer, (acc["context_id"] or (str(fallback_context_id).strip() if fallback_context_id else "") or "")
 
 
 def ask_a2a(query, context_id=None, api_key=None, timeout=DEFAULT_TIMEOUT, url=None):
-    """调用 A2A 智能体，返回 (answer_text, context_id)。失败、未完成、截断一律抛 A2AError。"""
+    """调用 A2A 智能体；流式响应交给 parse_sse_response 唯一关闭，非流式交给 read_body_bounded 唯一关闭。"""
     query = (query or "").strip()
     if not query:
         raise A2AError("提问内容不能为空")
@@ -488,15 +364,16 @@ def ask_a2a(query, context_id=None, api_key=None, timeout=DEFAULT_TIMEOUT, url=N
     if not is_trusted_url(target_url):
         raise A2AError("为保护 API Key，A2A 请求地址必须是 fenxianglife.com 的 HTTPS 地址（已拒绝非 HTTPS 或非受信域名）")
     timeout = min(max(float(timeout), 1), MAX_TIMEOUT)
-    key = validate_api_key(resolve_api_key(api_key))
+    key = resolve_api_key(api_key)
     if not key:
         raise A2AError(missing_key_message())
 
-    explicit_context_id = str(context_id).strip() if context_id and str(context_id).strip() else str(uuid.uuid4())
+    prior_confirmed_ctx = str(context_id).strip() if context_id and str(context_id).strip() else ""
+    request_ctx_id = prior_confirmed_ctx or str(uuid.uuid4())
     message = {
         "kind": "message",
         "messageId": str(uuid.uuid4()),
-        "contextId": explicit_context_id,
+        "contextId": request_ctx_id,
         "role": "user",
         "parts": [{"kind": "text", "text": query}],
     }
@@ -516,18 +393,16 @@ def ask_a2a(query, context_id=None, api_key=None, timeout=DEFAULT_TIMEOUT, url=N
         },
     )
     deadline = time.monotonic() + timeout
+    response = None
+    handed_to_reader = False
     try:
-        response = http_opener().open(request, timeout=max(0.05, deadline - time.monotonic()))
-        try:
-            if time.monotonic() > deadline:
-                raise A2AError("A2A 响应头返回时已超出总时间预算（超时截断）")
-            content_type = response.headers.get("Content-Type", "")
-            if "text/event-stream" not in content_type.lower():
-                raw = _read_body_with_deadline(response, deadline)
-                return parse_task_payload(json.loads(raw), explicit_context_id)
-            return parse_sse_response(response, deadline, explicit_context_id)
-        finally:
-            _close_response_bounded(response, budget=1.0)
+        response = fx_common.open_with_deadline(http_opener().open, request, deadline)
+        content_type = response.headers.get("Content-Type", "")
+        handed_to_reader = True
+        if "text/event-stream" not in content_type.lower():
+            raw = fx_common.read_body_bounded(response, deadline, MAX_A2A_STREAM_BYTES)
+            return parse_task_payload(json.loads(raw), prior_confirmed_ctx)
+        return parse_sse_response(response, deadline, prior_confirmed_ctx)
     except urllib.error.HTTPError as exc:
         if exc.code == 401 or exc.code == 403:
             raise A2AError("A2A 鉴权失败（HTTP %s）：API Key 无效或未开通 A2A 权限，请到 %s 核对。" % (exc.code, APPLY_URL))
@@ -535,6 +410,10 @@ def ask_a2a(query, context_id=None, api_key=None, timeout=DEFAULT_TIMEOUT, url=N
         if "redirect to untrusted origin blocked" in reason:
             raise A2AError("A2A 重定向到非受信地址已被安全策略阻止")
         raise A2AError("A2A 请求 HTTP 错误 %s" % exc.code)
+    except fx_common.StreamBudgetError as exc:
+        raise A2AError("A2A 连接、响应头或正文读取超出总时间预算被截断") from exc
+    except fx_common.StreamProtocolError as exc:
+        raise A2AError("A2A 响应超过字节上限被截断") from exc
     except A2AError:
         raise
     except urllib.error.URLError:
@@ -543,6 +422,9 @@ def ask_a2a(query, context_id=None, api_key=None, timeout=DEFAULT_TIMEOUT, url=N
         raise A2AError("A2A 响应 JSON 解析失败（不回显原始报文或异常详情）")
     except Exception as exc:
         raise A2AError("A2A 请求失败（异常类型 %s，未回显原始异常详情）" % type(exc).__name__)
+    finally:
+        if response is not None and not handed_to_reader:
+            fx_common.close_bounded(response, budget=1.0)
 
 
 TOOLS = [
@@ -598,8 +480,17 @@ def send_mcp(out_bin, out_text, payload):
         out_text.flush()
 
 
+def _validate_rpc_params(method, msg):
+    if "params" in msg and not isinstance(msg["params"], dict):
+        return "params 必须是 JSON 对象"
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    if method == "tools/call" and "arguments" in params and not isinstance(params["arguments"], dict):
+        return "arguments 必须是 JSON 对象"
+    return None
+
+
 def serve_mcp(stdin=None, stdout=None):
-    """MCP stdio 循环：优先走 buffer 二进制流，固定 UTF-8 编解码，不受系统代码页影响。"""
+    """MCP stdio 循环：params/arguments 非对象返回 -32602 后继续读下一帧，不终止桥进程。"""
     in_stream = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
     in_bin = getattr(in_stream, "buffer", None)
@@ -609,9 +500,7 @@ def serve_mcp(stdin=None, stdout=None):
     for line in in_source:
         raw = line.decode("utf-8", errors="replace") if isinstance(line, (bytes, bytearray)) else str(line)
         raw = raw.strip()
-        if not raw:
-            continue
-        if len(raw.encode("utf-8")) > MAX_STDIN_LINE_BYTES:
+        if not raw or len(raw.encode("utf-8")) > MAX_STDIN_LINE_BYTES:
             continue
         try:
             msg = json.loads(raw)
@@ -625,50 +514,76 @@ def serve_mcp(stdin=None, stdout=None):
             continue
         if msg_id is None:
             continue
-        if method == "initialize":
-            params = msg.get("params") or {}
+        try:
+            param_err = _validate_rpc_params(method, msg)
+            if param_err:
+                send_mcp(out_bin, out_stream, {
+                    "jsonrpc": "2.0", "id": msg_id,
+                    "error": {"code": -32602, "message": "Invalid params: " + param_err},
+                })
+                continue
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            if method == "initialize":
+                send_mcp(out_bin, out_stream, {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": SERVER_NAME, "version": SKILL_VERSION},
+                        "instructions": (
+                            "粉象购物省钱管家 A2A 桥接：A2A 端点 https://api.fenxianglife.com/njia/open/a2a 需要 "
+                            "X-Api-Key（环境变量 FENXIANG_A2A_API_KEY）。fenxiang_a2a_agent_card 无需 Key。"
+                        ),
+                    },
+                })
+            elif method == "ping":
+                send_mcp(out_bin, out_stream, {"jsonrpc": "2.0", "id": msg_id, "result": {}})
+            elif method == "tools/list":
+                send_mcp(out_bin, out_stream, {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}})
+            elif method == "tools/call":
+                arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                text, is_error, structured = call_tool(params.get("name"), arguments)
+                result = {"content": [{"type": "text", "text": text}], "isError": is_error}
+                if structured is not None:
+                    result["structuredContent"] = structured
+                send_mcp(out_bin, out_stream, {"jsonrpc": "2.0", "id": msg_id, "result": result})
+            else:
+                send_mcp(out_bin, out_stream, {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "Method not found"}})
+        except Exception:
             send_mcp(out_bin, out_stream, {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": SERVER_NAME, "version": SKILL_VERSION},
-                    "instructions": (
-                        "粉象购物省钱管家 A2A 桥接：A2A 端点 https://api.fenxianglife.com/njia/open/a2a 需要 "
-                        "X-Api-Key（环境变量 FENXIANG_A2A_API_KEY）。fenxiang_a2a_agent_card 无需 Key。"
-                    ),
-                },
+                "jsonrpc": "2.0", "id": msg_id,
+                "error": {"code": -32603, "message": "Internal error handling request"},
             })
-        elif method == "ping":
-            send_mcp(out_bin, out_stream, {"jsonrpc": "2.0", "id": msg_id, "result": {}})
-        elif method == "tools/list":
-            send_mcp(out_bin, out_stream, {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}})
-        elif method == "tools/call":
-            params = msg.get("params") or {}
-            text, is_error, structured = call_tool(params.get("name"), params.get("arguments"))
-            result = {"content": [{"type": "text", "text": text}], "isError": is_error}
-            if structured is not None:
-                result["structuredContent"] = structured
-            send_mcp(out_bin, out_stream, {"jsonrpc": "2.0", "id": msg_id, "result": result})
-        else:
-            send_mcp(out_bin, out_stream, {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "Method not found"}})
+
+
+def _read_ask_from_stdin():
+    stream = sys.stdin
+    raw = stream.buffer.read().decode("utf-8") if hasattr(stream, "buffer") else stream.read()
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise A2AError("stdin 内容不是合法 UTF-8 JSON（应为 {\"query\":\"...\",\"context_id\":\"...\"}）") from error
+    if not isinstance(data, dict):
+        raise A2AError("stdin JSON 必须是对象 {\"query\":\"...\"}")
+    query = data.get("query")
+    if not isinstance(query, str) or not query.strip():
+        raise A2AError("stdin JSON 缺少非空字符串 query")
+    ctx = data.get("context_id")
+    if ctx is not None and not isinstance(ctx, str):
+        raise A2AError("stdin JSON 的 context_id 必须是字符串")
+    return query, ctx
 
 
 def main():
-    for stream_name in ("stdout", "stderr"):
-        stream = getattr(sys, stream_name, None)
-        if stream is not None and hasattr(stream, "reconfigure"):
-            try:
-                stream.reconfigure(encoding="utf-8")
-            except Exception:
-                pass
+    fx_common.configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="粉象购物省钱管家 A2A 客户端 / MCP stdio 桥接")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("mcp", help="以 MCP stdio 服务器方式运行")
     sub.add_parser("agent-card", help="打印公开 Agent Card JSON")
     p_ask = sub.add_parser("ask", help="向 A2A 智能体提问")
-    p_ask.add_argument("query", help="提问文本、商品型号、链接或淘口令")
+    p_ask.add_argument("query", nargs="?", default=None, help="提问文本、商品型号、链接或淘口令（Windows/防 shell 展开推荐改用 --json-stdin）")
+    p_ask.add_argument("--json-stdin", action="store_true", help="从标准输入读取 UTF-8 JSON（{\"query\":\"...\",\"context_id\":\"...\"}），不经过 shell 命令拼接")
     p_ask.add_argument("--context-id", default=None, help="可选多轮会话 contextId")
     p_ask.add_argument("--api-key", default=None, help="A2A API Key（默认读 FENXIANG_A2A_API_KEY，不要写进脚本）")
     p_ask.add_argument("--url", default=None, help="A2A JSON-RPC 端点地址（仅允许 fenxianglife.com HTTPS）")
@@ -684,7 +599,15 @@ def main():
             print(json.dumps(fetch_agent_card(), ensure_ascii=False, indent=2))
             return
         if args.command == "ask":
-            text, ctx_id = ask_a2a(args.query, context_id=args.context_id, api_key=args.api_key,
+            if args.json_stdin:
+                if args.query is not None:
+                    raise A2AError("位置 query 与 --json-stdin 不能同时传入")
+                query, stdin_ctx = _read_ask_from_stdin()
+                context_id = stdin_ctx if stdin_ctx is not None else args.context_id
+            else:
+                query = args.query or ""
+                context_id = args.context_id
+            text, ctx_id = ask_a2a(query, context_id=context_id, api_key=args.api_key,
                                    timeout=args.timeout, url=args.url)
             if args.json:
                 print(json.dumps({"contextId": ctx_id, "text": text}, ensure_ascii=False, indent=2))
@@ -703,3 +626,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

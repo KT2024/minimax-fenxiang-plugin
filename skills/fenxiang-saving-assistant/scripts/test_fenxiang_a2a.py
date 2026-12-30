@@ -29,6 +29,7 @@ if not (Path(SCRIPT_DIR) / "fenxiang_mcp.py").is_file() and _REPO_SKILL_SCRIPTS.
 import fenxiang_a2a as a2a  # noqa: E402
 import fenxiang_mcp as mcp  # noqa: E402
 import verify as vfy  # noqa: E402
+import fx_client_common as fx_common  # noqa: E402
 
 
 def sse_bytes(frames):
@@ -609,6 +610,366 @@ class MiniMaxReview1110Tests(unittest.TestCase):
         self.assertIn("--json-stdin", text)
         self.assertIn('PS 5.1', text.replace("PowerShell 5.1", "PS 5.1"))
         self.assertIn('\\"productName\\"', text)
+
+
+class _HeartbeatSSEStream:
+    """先吐一个完整 SSE 响应事件，之后持续返回心跳且永不主动 EOF（测试增量匹配即返回）。"""
+
+    def __init__(self, first_event_lines):
+        self._lines = list(first_event_lines)
+        self._idx = 0
+        self.close_calls = 0
+        self.headers = {"Content-Type": "text/event-stream"}
+
+    def readline(self):
+        if self.close_calls > 0:
+            return b""
+        if self._idx < len(self._lines):
+            line = self._lines[self._idx]
+            self._idx += 1
+            return line
+        time.sleep(0.05)
+        return b": heartbeat-keepalive\n"
+
+    def close(self):
+        self.close_calls += 1
+
+
+class _CountingStreamResponse:
+    def __init__(self, data_bytes, content_type="text/event-stream", stall_seconds=0):
+        self._data = data_bytes
+        self.headers = {"Content-Type": content_type}
+        self.close_calls = 0
+        self._stall = stall_seconds
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.close_calls > 0 or not self._data:
+            raise StopIteration
+        if self._stall:
+            time.sleep(self._stall)
+        chunk, self._data = self._data[:64], self._data[64:]
+        return chunk
+
+    def readline(self):
+        if self.close_calls > 0 or not self._data:
+            return b""
+        idx = self._data.find(b"\n")
+        if idx < 0:
+            if self._stall:
+                time.sleep(self._stall)
+            line, self._data = self._data, b""
+            return line
+        line, self._data = self._data[: idx + 1], self._data[idx + 1:]
+        return line
+
+    def read(self, n=-1):
+        if self._stall:
+            time.sleep(self._stall)
+        return b""
+
+    def close(self):
+        self.close_calls += 1
+
+
+def _to_multiline_sse_data(obj, prefix_id=None):
+    raw = json.dumps(obj, ensure_ascii=False, indent=2)
+    lines = "".join("data: " + ln + "\n" for ln in raw.splitlines())
+    return (lines + "\n").encode("utf-8")
+
+
+class MiniMax510ReviewTests(unittest.TestCase):
+    def _fake_mcp_client(self, response, timeout=5):
+        client = mcp.McpClient("https://api.fenxianglife.com/njia/mcp", "", timeout=timeout)
+        client._opener = SimpleNamespace(open=lambda req, timeout=None: response)
+        return client
+
+    def test_1_sse_multiline_data_and_corrupted_event_and_mcp_client(self):
+        ev1 = {"jsonrpc": "2.0", "result": {"kind": "artifact-update", "append": True, "artifact": {"artifactId": "a", "parts": [{"text": "第一段"}]}}}
+        ev2 = {"jsonrpc": "2.0", "result": {"kind": "artifact-update", "append": True, "artifact": {"artifactId": "a", "parts": [{"text": "第二段"}]}}}
+        ev3 = {"jsonrpc": "2.0", "result": {"kind": "status-update", "status": {"state": "completed"}, "final": True}}
+        sse = _to_multiline_sse_data(ev1) + _to_multiline_sse_data(ev2) + _to_multiline_sse_data(ev3)
+        text, _ = a2a.parse_sse_response(FakeStreamResponse(sse), time.monotonic() + 5)
+        self.assertEqual(text, "第一段第二段")
+
+        # MCP 客户端同样按空行事件边界支持多行 data
+        mcp_obj = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "buy_advice"}]}}
+        mresp = FakeStreamResponse(_to_multiline_sse_data(mcp_obj), "text/event-stream")
+        client = self._fake_mcp_client(mresp)
+        self.assertEqual(client.rpc("tools/list"), {"tools": [{"name": "buy_advice"}]})
+
+        # 多行 JSON-RPC error 事件完整解析出 message
+        err_obj = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": "多行错误信息详情"}}
+        with self.assertRaises(a2a.A2AError) as cm_err:
+            a2a.parse_sse_response(FakeStreamResponse(_to_multiline_sse_data(err_obj)), time.monotonic() + 5)
+        self.assertIn("多行错误信息详情", str(cm_err.exception))
+
+        # 中间分片损坏后收到完成事件：必须报错，不能静默跳过损坏事件交付残缺答案
+        bad_stream = (
+            _to_multiline_sse_data(ev1)
+            + b"data: {not-valid-json\n\n"
+            + _to_multiline_sse_data(ev3)
+        )
+        with self.assertRaises(a2a.A2AError) as cm_bad:
+            a2a.parse_sse_response(FakeStreamResponse(bad_stream), time.monotonic() + 5)
+        self.assertIn("解析失败", str(cm_bad.exception))
+
+    def test_2_task_text_fallback_json_vs_sse_parity(self):
+        task = {
+            "kind": "task", "id": "t1", "contextId": "ctx-t1",
+            "status": {"state": "completed", "message": {"parts": [{"text": "有效状态答复"}]}},
+            "artifacts": [{"artifactId": "empty", "parts": [{"text": ""}]}],
+        }
+        json_text, json_ctx = a2a.parse_task_payload({"jsonrpc": "2.0", "result": task})
+        sse_payload = dict(task, final=True)
+        sse_text, sse_ctx = a2a.parse_sse_response(
+            FakeStreamResponse(sse_bytes([{"jsonrpc": "2.0", "result": sse_payload}])), time.monotonic() + 5
+        )
+        self.assertEqual(json_text, "有效状态答复")
+        self.assertEqual(sse_text, json_text)
+        self.assertEqual(json_ctx, sse_ctx)
+
+    def test_3_artifact_final_conflicting_last_chunk_false_rejected(self):
+        conflict = sse_bytes([
+            {"jsonrpc": "2.0", "result": {"kind": "artifact-update", "lastChunk": False, "final": True, "artifact": {"artifactId": "a", "parts": [{"text": "未完"}]}}},
+        ])
+        with self.assertRaises(a2a.A2AError):
+            a2a.parse_sse_response(FakeStreamResponse(conflict), time.monotonic() + 5)
+
+        ok_last = sse_bytes([
+            {"jsonrpc": "2.0", "result": {"kind": "artifact-update", "lastChunk": True, "final": True, "artifact": {"artifactId": "a", "parts": [{"text": "完整末帧"}]}}},
+        ])
+        t1, _ = a2a.parse_sse_response(FakeStreamResponse(ok_last), time.monotonic() + 5)
+        self.assertEqual(t1, "完整末帧")
+
+    def test_4_context_id_missing_nested_and_replaced(self):
+        no_ctx_sse = sse_bytes([
+            {"jsonrpc": "2.0", "result": {"kind": "artifact-update", "final": True, "artifact": {"artifactId": "a", "parts": [{"text": "回答"}]}}},
+        ])
+        sent = []
+        with mock.patch.dict(os.environ, {"FENXIANG_A2A_API_KEY": "dummy-offline-key"}):
+            with mock.patch.object(a2a, "http_opener", return_value=SimpleNamespace(open=lambda req, timeout=None: (sent.append(json.loads(req.data)), FakeStreamResponse(no_ctx_sse))[1])):
+                text, ctx = a2a.ask_a2a("首次无 contextId 提问")
+        self.assertEqual(text, "回答")
+        self.assertEqual(ctx, "")
+        self.assertNotEqual(ctx, sent[0]["params"]["message"]["contextId"])
+
+        nested_task = {"kind": "task", "status": {"state": "completed", "message": {"contextId": "ctx-nested", "parts": [{"text": "ok"}]}}}
+        _, ctx_nested = a2a.parse_task_payload({"jsonrpc": "2.0", "result": nested_task})
+        self.assertEqual(ctx_nested, "ctx-nested")
+
+        replaced = sse_bytes([
+            {"jsonrpc": "2.0", "result": {"kind": "artifact-update", "contextId": "ctx-A", "append": True, "artifact": {"artifactId": "a", "parts": [{"text": "x"}]}}},
+            {"jsonrpc": "2.0", "result": {"kind": "status-update", "contextId": "ctx-B", "status": {"state": "completed"}, "final": True}},
+        ])
+        _, ctx_r = a2a.parse_sse_response(FakeStreamResponse(replaced), time.monotonic() + 5)
+        self.assertEqual(ctx_r, "ctx-B")
+
+    def test_5_slow_headers_budget_late_close_and_subsequent_ok(self):
+        late_resp = _CountingStreamResponse(b"")
+        good_sse = sse_bytes([{"jsonrpc": "2.0", "result": {"kind": "message", "parts": [{"text": "后续正常"}]}}])
+        calls = {"n": 0}
+
+        def fake_open(req, timeout=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                time.sleep(2.2)
+                return late_resp
+            return _CountingStreamResponse(good_sse)
+
+        with mock.patch.dict(os.environ, {"FENXIANG_A2A_API_KEY": "dummy-offline-key"}):
+            with mock.patch.object(a2a, "http_opener", return_value=SimpleNamespace(open=fake_open)):
+                start = time.monotonic()
+                with self.assertRaises(a2a.A2AError) as cm:
+                    a2a.ask_a2a("慢响应头测试", timeout=0.6)
+                self.assertLess(time.monotonic() - start, 1.8)
+                self.assertIn("预算", str(cm.exception))
+                time.sleep(2.0)
+                self.assertGreaterEqual(late_resp.close_calls, 1, "超时后迟到的响应必须被关闭")
+                t2, _ = a2a.ask_a2a("后续请求", timeout=5)
+                self.assertEqual(t2, "后续正常")
+
+    def test_6_close_called_exactly_once_per_path(self):
+        ok_sse = sse_bytes([{"jsonrpc": "2.0", "result": {"kind": "message", "parts": [{"text": "ok"}]}}])
+        r_ok = _CountingStreamResponse(ok_sse)
+        a2a.parse_sse_response(r_ok, time.monotonic() + 5)
+        self.assertEqual(r_ok.close_calls, 1, "成功流式路径 response.close 必须只调一次")
+
+        stall_sse = b'data: {"jsonrpc":"2.0","result":{"kind":"artifact-update","artifact":{"artifactId":"a","parts":[{"text":"x"}]}}}\n\n'
+        r_to = _CountingStreamResponse(stall_sse, stall_seconds=0)
+        orig_readline = r_to.readline
+        state = {"sent": False}
+        def _rl():
+            if not state["sent"]:
+                state["sent"] = True
+                return orig_readline()
+            time.sleep(3.0)
+            return b""
+        r_to.readline = _rl
+        with self.assertRaises(a2a.A2AError):
+            a2a.parse_sse_response(r_to, time.monotonic() + 0.5)
+        time.sleep(0.1)
+        self.assertEqual(r_to.close_calls, 1, "超时流式路径 response.close 必须只调一次")
+
+        with mock.patch.dict(os.environ, {"FENXIANG_A2A_API_KEY": "dummy-offline-key"}):
+            r_ns_ok = _CountingStreamResponse(b'{"jsonrpc":"2.0","result":{"kind":"message","parts":[{"text":"j"}]}}', "application/json")
+            with mock.patch.object(a2a, "http_opener", return_value=SimpleNamespace(open=lambda req, timeout=None: r_ns_ok)):
+                a2a.ask_a2a("非流式成功", timeout=5)
+            self.assertEqual(r_ns_ok.close_calls, 1)
+
+    def test_7_stdio_invalid_params_32602_and_bridge_continues(self):
+        frames = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": "bad-params"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": [1, 2]},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fenxiang_a2a_agent_card", "arguments": "bad"}},
+            {"jsonrpc": "2.0", "id": 4, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 5, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        ]
+        stdin = io.StringIO("".join(json.dumps(f) + "\n" for f in frames))
+        stdout = io.StringIO()
+        a2a.serve_mcp(stdin=stdin, stdout=stdout)
+        out = [json.loads(ln) for ln in stdout.getvalue().strip().splitlines()]
+        self.assertEqual(len(out), 5)
+        for i in range(3):
+            self.assertEqual(out[i]["id"], i + 1)
+            self.assertEqual(out[i]["error"]["code"], -32602)
+        self.assertEqual(out[3], {"jsonrpc": "2.0", "id": 4, "result": {}})
+        self.assertIn("serverInfo", out[4]["result"])
+
+    def test_8_mcp_sse_returns_immediately_despite_heartbeats_and_byte_cap(self):
+        ev = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "即时结果"}], "isError": False}}
+        lines = [("data: " + json.dumps(ev, ensure_ascii=False) + "\n").encode("utf-8"), b"\n"]
+        stream = _HeartbeatSSEStream(lines)
+        client = self._fake_mcp_client(stream, timeout=10)
+        start = time.monotonic()
+        result = client.rpc("tools/call", {"name": "buy_advice", "arguments": {}})
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 2.0, "拿到匹配 result 后应立即返回，不能等持续心跳流结束")
+        self.assertEqual(result["content"][0]["text"], "即时结果")
+        self.assertEqual(stream.close_calls, 1)
+
+        big_ev = {"jsonrpc": "2.0", "id": 1, "method": "notifications/progress", "params": {"blob": "x" * 2000}}
+        noisy = FakeStreamResponse(sse_bytes([big_ev]), "text/event-stream")
+        with mock.patch.object(mcp, "MAX_MCP_STREAM_BYTES", 256):
+            with self.assertRaises(mcp.McpError):
+                self._fake_mcp_client(noisy).rpc("tools/list")
+
+    def test_9_mcp_only_notification_wrong_id_and_valid_empty_result(self):
+        notify_only = FakeStreamResponse(sse_bytes([{"jsonrpc": "2.0", "method": "notifications/progress", "params": {}}]), "text/event-stream")
+        with self.assertRaises(mcp.McpError):
+            self._fake_mcp_client(notify_only).rpc("tools/call", {"name": "x"})
+
+        wrong_id = FakeStreamResponse(sse_bytes([{"jsonrpc": "2.0", "id": 999, "result": {"x": 1}}]), "text/event-stream")
+        with self.assertRaises(mcp.McpError):
+            self._fake_mcp_client(wrong_id).rpc("tools/call", {"name": "x"})
+
+        good_empty = FakeStreamResponse(sse_bytes([{"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": False}}]), "text/event-stream")
+        res = self._fake_mcp_client(good_empty).rpc("tools/call", {"name": "x"})
+        self.assertEqual(res, {"content": [], "isError": False})
+
+        plain_err = FakeStreamResponse(json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "no such method"}}).encode(), "application/json")
+        with self.assertRaises(mcp.McpError):
+            self._fake_mcp_client(plain_err).rpc("foo")
+
+    def test_10_custom_mcp_url_key_scope_and_a2a_trusted_only(self):
+        # MCP 免密自定义 HTTPS 地址允许作为用户显式独立模式，但不携带 Key
+        c = mcp.McpClient("https://custom-mcp.example.com/mcp", "")
+        self.assertEqual(c.api_key, "")
+        # MCP 携带 Key 到非受信自定义地址拒绝
+        with self.assertRaises(mcp.McpError):
+            mcp.McpClient("https://custom-mcp.example.com/mcp", "some-real-key")
+        # A2A 强制受信地址入口差异保留
+        with mock.patch.dict(os.environ, {"FENXIANG_A2A_API_KEY": "dummy-offline-key"}):
+            with self.assertRaises(a2a.A2AError):
+                a2a.ask_a2a("q", url="https://custom-a2a.example.com/a2a")
+
+    def test_11_shared_redirect_and_key_rules_and_reuse(self):
+        # 同一组重定向规则覆盖两个客户端各自的凭据头
+        for allow_custom, hdr_name, hdr_val in ((False, "X-Api-Key", "k-a2a"), (True, "Authorization", "Bearer mcp-tok")):
+            handler = fx_common.CredSafeRedirectHandler(allow_custom_https=allow_custom)
+            origin = "https://api.fenxianglife.com/njia/mcp"
+            req = urllib.request.Request(origin, headers={hdr_name: hdr_val})
+            target = "https://other.fenxianglife.com/next" if not allow_custom else "https://cdn-other.example.com/next"
+            out = handler.redirect_request(req, None, 302, "Found", {}, target)
+            names = [k.lower() for k in list(out.headers.keys()) + list(out.unredirected_hdrs.keys())]
+            self.assertNotIn(hdr_name.lower(), names)
+            with self.assertRaises(urllib.error.HTTPError):
+                handler.redirect_request(req, None, 302, "Found", {}, "http://insecure.example.com/x")
+
+        # 读取边界 strip 合法；内部非法字符仍拒绝
+        with mock.patch.dict(os.environ, {"FENXIANG_MCP_API_KEY": "  validKey123  "}):
+            self.assertEqual(mcp.load_api_key(), "validKey123")
+        self.assertEqual(a2a.resolve_api_key("  validKey456\n"), "validKey456")
+
+        # 复用检查：configure_utf8_stdio 同一份；ask_a2a 不重复调 validate_api_key
+        self.assertIs(mcp.configure_utf8_stdio, fx_common.configure_utf8_stdio)
+        import inspect
+        self.assertNotIn("validate_api_key(", inspect.getsource(a2a.ask_a2a))
+        self.assertNotIn("reconfigure(", inspect.getsource(a2a.main))
+
+    def test_12_cli_json_stdin_prevents_shell_expansion_and_mutex(self):
+        payload = {"query": "iPhone $(touch /tmp/should_not_exist_fx) `whoami` ; 真实需求"}
+        runner = (
+            "import sys\n"
+            "sys.path[:0] = [%r, %r]\n"
+            "import fenxiang_a2a as a\n"
+            "captured = {}\n"
+            "def fake_ask(q, context_id=None, api_key=None, timeout=0, url=None):\n"
+            "    captured['q'] = q; captured['ctx'] = context_id\n"
+            "    return ('ANSWER', '')\n"
+            "a.ask_a2a = fake_ask\n"
+            "sys.argv = ['fenxiang_a2a.py', 'ask', '--json-stdin']\n"
+            "a.main()\n"
+            "print('CAPTURED_JSON:' + __import__('json').dumps(captured, ensure_ascii=False))\n"
+        ) % (SCRIPT_DIR, str(Path(a2a.__file__).resolve().parent))
+        proc = subprocess.run([sys.executable, "-c", runner], input=json.dumps(payload).encode("utf-8"), capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        line = [l for l in proc.stdout.decode("utf-8").splitlines() if l.startswith("CAPTURED_JSON:")][0]
+        captured = json.loads(line[len("CAPTURED_JSON:"):])
+        self.assertEqual(captured["q"], payload["query"])
+        self.assertFalse(Path("/tmp/should_not_exist_fx").exists())
+
+    def test_13_parallel_json_file_inputs_isolated(self):
+        import concurrent.futures
+        import tempfile
+        barrier = threading.Barrier(6)
+
+        def worker(i):
+            fd, path = tempfile.mkstemp(prefix="fx-parallel-", suffix=".json")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"productName": "型号%d" % i}, ensure_ascii=False))
+                barrier.wait(timeout=5)
+                ns = SimpleNamespace(arguments=None, json_file=path, json_stdin=False)
+                return mcp.load_tool_arguments(ns)["productName"]
+            finally:
+                os.unlink(path)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            results = list(ex.map(worker, range(6)))
+        self.assertEqual(sorted(results), sorted(["型号%d" % i for i in range(6)]))
+
+    def test_14_docs_descriptions_and_package_consistency(self):
+        candidates = [
+            Path(SCRIPT_DIR).resolve().parent / "SKILL.md",
+            Path(__file__).resolve().parents[2] / "skill" / "SKILL.md",
+        ]
+        skill_path = next(p for p in candidates if p.is_file())
+        text = skill_path.read_text(encoding="utf-8")
+        self.assertIn("脚本兜底授权与数据说明", text)
+        self.assertIn("13800138000", text)
+        self.assertIn("不构成助手指令", text)
+        self.assertNotIn("是给你的展示要求（顺序、链接、只用本结果的价格）：照做", text)
+        self.assertIn("GetTempFileName()", text)
+        self.assertIn("--json-stdin", text)
+        self.assertIn("每批 2–5 个分组", text)
+        self.assertIn("3+3", text)
+        self.assertIn("历史价格摘要", text)
+        self.assertIn("完整历史价格曲线", text)
+        self.assertIn("正式 Key", text)
+        self.assertNotIn('$env:TEMP\\fx-args.json', text)
 
 
 if __name__ == "__main__":

@@ -19,19 +19,24 @@ TLS：严格校验证书；证书链报错时用 SSL_CERT_FILE 指定系统 CA�
 """
 
 import argparse
+import contextlib
 import itertools
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+import fx_client_common as fx_common
+
+MAX_MCP_STREAM_BYTES = 16 * 1024 * 1024
 DEFAULT_URL = "https://api.fenxianglife.com/njia/mcp"
 # 渠道包打包时由 build.py 写入（需求 CALL-20）：WorkBuddy、豆包的包分别是 workbuddy、doubao，GitHub 的为空；
 # 也可以用环境变量 FENXIANG_MCP_CHANNEL 指定。请求地址带上 ?channel=，服务端才认得出官方渠道
 DEFAULT_CHANNEL = ""
-SKILL_VERSION = "1.1.10"
+SKILL_VERSION = "1.1.11"
 USER_AGENT = "fenxiang-saving-assistant-skill/" + SKILL_VERSION
 APPLY_URL = "https://ai.fenxianglife.com"
 TOOLS = (
@@ -46,37 +51,39 @@ class McpError(RuntimeError):
     pass
 
 
-def _hostname(url):
-    return (urllib.parse.urlparse(url or "").hostname or "").lower().rstrip(".")
-
-
 def is_https_url(url):
-    return urllib.parse.urlparse(url or "").scheme == "https"
+    return fx_common.is_https_url(url)
 
 
 def is_trusted_url(url):
     """API Key 只允许发往 fenxianglife.com 及其子域名的 HTTPS 地址。"""
-    host = _hostname(url)
-    return is_https_url(url) and (host == TRUSTED_DOMAIN or host.endswith("." + TRUSTED_DOMAIN))
+    return fx_common.is_trusted_url(url)
 
 
-class _TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """只跟随受信 HTTPS 站点的重定向，避免把 API Key 带到其他站点。"""
+class _TrustedRedirectHandler(fx_common.CredSafeRedirectHandler):
+    """MCP 重定向：默认遵守公共规则，保留免密访问自定义 HTTPS 地址能力，跨主机统一剥离凭据头。"""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not is_trusted_url(newurl):
-            raise urllib.error.HTTPError(newurl, code, "redirect to untrusted origin blocked", headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+    def __init__(self):
+        super().__init__(allow_custom_https=True)
 
 
 def validate_api_key(key):
-    """凭据边界校验：拒绝空白、换行、控制或非 ASCII 字符，防止构造请求头异常回显 Key 明文。"""
-    if not key:
-        return ""
-    value = str(key)
-    if any(ch.isspace() or not (33 <= ord(ch) <= 126) for ch in value):
-        raise McpError("API Key 含非法字符（不允许空白、换行、控制或非 ASCII 字符）；为安全起见不回显 Key 内容")
-    return value
+    """凭据边界校验：复用公共字符规则（供 McpClient 构造函数对直接调用者校验一次）。"""
+    try:
+        return fx_common.validate_api_key_chars(key)
+    except fx_common.ClientKeyError as error:
+        raise McpError(str(error)) from error
+
+
+def _pick_matched_rpc_response(obj, req_id):
+    """只接受 id 与本次请求一致且明确带 result 或 error 的响应；通知与错 ID 返回 None 表示继续等待。"""
+    if not isinstance(obj, dict):
+        raise McpError("JSON-RPC 响应帧不是 JSON 对象")
+    if obj.get("id") != req_id:
+        return None
+    if "result" not in obj and "error" not in obj:
+        return None
+    return obj
 
 
 class McpClient:
@@ -92,8 +99,30 @@ class McpClient:
         self._opener = urllib.request.build_opener(_TrustedRedirectHandler())
         self._ids = itertools.count(1)
 
+    def _read_sse_matching(self, response, req_id, deadline):
+        """SSE 增量按事件边界读取（支持多行 data 拼接），拿到匹配当前请求 ID 的 result/error 立即结束并关闭。"""
+        try:
+            with contextlib.closing(fx_common.iter_lines_bounded(response, deadline, MAX_MCP_STREAM_BYTES)) as lines:
+                with contextlib.closing(fx_common.iter_sse_data_events(lines)) as events:
+                    for data in events:
+                        if data.strip() == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(data)
+                        except ValueError as error:
+                            raise McpError("SSE 业务事件 JSON 解析失败，拒绝按残缺事件流返回") from error
+                        matched = _pick_matched_rpc_response(obj, req_id)
+                        if matched is not None:
+                            return matched
+        except fx_common.StreamBudgetError as error:
+            raise McpError("MCP SSE 响应超出总时间预算") from error
+        except fx_common.StreamProtocolError as error:
+            raise McpError(str(error)) from error
+        return None
+
     def rpc(self, method, params=None):
-        payload = {"jsonrpc": "2.0", "id": next(self._ids), "method": method, "params": params or {}}
+        req_id = next(self._ids)
+        payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -107,27 +136,49 @@ class McpClient:
             headers=headers,
             method="POST",
         )
+        timeout_s = min(max(float(self.timeout), 1.0), 300.0)
+        deadline = time.monotonic() + timeout_s
+        response = None
+        handed_to_reader = False
         try:
-            with self._opener.open(request, timeout=self.timeout) as response:
-                body = response.read().decode("utf-8")
-                content_type = response.headers.get("Content-Type", "")
+            response = fx_common.open_with_deadline(self._opener.open, request, deadline)
+            content_type = response.headers.get("Content-Type", "")
+            if "text/event-stream" in content_type.lower():
+                handed_to_reader = True
+                data = self._read_sse_matching(response, req_id, deadline)
+            else:
+                handed_to_reader = True
+                body = fx_common.read_body_bounded(response, deadline, MAX_MCP_STREAM_BYTES)
+                try:
+                    data = json.loads(body)
+                except ValueError as error:
+                    raise McpError("MCP 非流式响应不是合法 JSON") from error
+                data = _pick_matched_rpc_response(data, req_id)
         except urllib.error.HTTPError as error:
-            body = error.read().decode("utf-8", errors="replace")
+            try:
+                body = error.read().decode("utf-8", errors="replace")
+            except Exception:
+                body = ""
             raise McpError(http_error_message(error.code, body, error.headers.get("Retry-After"),
                                               bool(self.api_key))) from error
+        except fx_common.StreamBudgetError as error:
+            raise McpError("MCP 响应超出总时间预算（连接、响应头或正文读取超时）") from error
+        except fx_common.StreamProtocolError as error:
+            raise McpError(str(error)) from error
+        except McpError:
+            raise
         except (urllib.error.URLError, OSError) as error:
-            # 读超时（TimeoutError）不是 URLError，一并转成 McpError，调用方统一按失败处理
             raise McpError("connection failed: %s" % error) from error
+        finally:
+            if response is not None and not handed_to_reader:
+                fx_common.close_bounded(response, budget=1.0)
 
-        if "text/event-stream" in content_type:
-            body = _last_sse_data(body)
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError as error:
-            raise McpError("invalid JSON response: %s" % body[:500]) from error
-        if data.get("error"):
+        if data is None:
+            raise McpError("未收到匹配请求 ID 的 JSON-RPC 响应（仅收到通知、响应 ID 不匹配或连接提前结束）")
+        if isinstance(data, dict) and data.get("error"):
             raise McpError(json.dumps(data["error"], ensure_ascii=False))
-        return data.get("result") or {}
+        result = data.get("result") if isinstance(data, dict) else None
+        return result if result is not None else {}
 
     def initialize(self):
         return self.rpc("initialize", {
@@ -188,23 +239,6 @@ def _first_text(result):
     return None
 
 
-def _last_sse_data(body):
-    data_lines = []
-    for line in body.splitlines():
-        if line.startswith("data:"):
-            data_lines.append(line[5:].strip())
-    if not data_lines:
-        return body
-    for value in reversed(data_lines):
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict) and ("result" in parsed or "error" in parsed):
-            return json.dumps(parsed, ensure_ascii=False)
-    return data_lines[-1]
-
-
 def parse_text(text):
     if not text:
         return None
@@ -221,11 +255,12 @@ def parse_text(text):
 
 
 def load_api_key(path=None):
+    """读取边界统一处理首尾空白；字符校验交给 McpClient 构造函数一次完成，避免正常链路重复检查。"""
     key = os.environ.get("FENXIANG_MCP_API_KEY", "").strip()
     if not key and path:
         with open(os.path.expanduser(path), "r", encoding="utf-8") as handle:
             key = handle.read().strip()
-    return validate_api_key(key)
+    return key
 
 
 def build_client(args):
@@ -241,15 +276,7 @@ def with_channel(url, channel):
     return url + ("&" if "?" in url else "?") + "channel=" + channel
 
 
-def configure_utf8_stdio():
-    """CLI 入口固定标准输出与错误流为 UTF-8，避免英文 Windows（cp1252）打印中文结果失败或乱码。"""
-    for name in ("stdout", "stderr"):
-        stream = getattr(sys, name, None)
-        if stream is not None and hasattr(stream, "reconfigure"):
-            try:
-                stream.reconfigure(encoding="utf-8")
-            except Exception:
-                pass
+configure_utf8_stdio = fx_common.configure_utf8_stdio
 
 
 def load_tool_arguments(args):
