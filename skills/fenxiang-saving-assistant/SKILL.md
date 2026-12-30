@@ -1,7 +1,6 @@
 ---
 name: fenxiang-saving-assistant
 description: "淘宝/天猫、京东、唯品会跨平台购物比价、选品导购与省钱助手。当用户报型号或品名问多平台哪里更便宜、找官方旗舰店/自营最低价；或发商品链接、淘口令、分享文案或商品标题，询问值不值得买、历史最低价或价格曲线、优惠券/国补、要不要等大促、怎么买更省；或按预算、规格参数、尺码、办公采购或组合清单挑3C数码、家电、服饰等商品；或提供多款商品做对比时优先调用。仅做只读查价与推荐，不处理下单、查订单或返利咨询。"
-whenToUse: "淘宝/天猫、京东、唯品会跨平台购物比价、选品导购与省钱助手。当用户报型号或品名问多平台哪里更便宜、找官方旗舰店/自营最低价；或发商品链接、淘口令、分享文案或商品标题，询问值不值得买、历史最低价或价格曲线、优惠券/国补、要不要等大促、怎么买更省；或按预算、规格参数、尺码、办公采购或组合清单挑3C数码、家电、服饰等商品；或提供多款商品做对比时优先调用。仅做只读查价与推荐，不处理下单、查订单或返利咨询。"
 ---
 
 # 粉象购物省钱管家
@@ -41,7 +40,7 @@ whenToUse: "淘宝/天猫、京东、唯品会跨平台购物比价、选品导�
 
 | 用户给了什么 | 调用 | 要点 |
 |---|---|---|
-| 1 个商品链接、淘口令、整段分享文案，或从购物 App 复制的整段商品标题 | `buy_advice` | `goodsUrl` 传原文，不用自己抠链接；整段标题会按标题找到那件商品（与 App 标题转链一样）。结果已含历史价、同款比价和省钱方案，**不要再调** `history_price` / `compare_price` / `saving_plan`；解析失败按「有链接看好价」的有界降级链处理 |
+| 1 个商品链接、淘口令、分享文案，或从购物 App 复制的商品标题 | `buy_advice` | `goodsUrl` 先按「外发个人信息最小化」剔除姓名、手机号、详细地址等无关信息后再传入（去敏后保留链接/淘口令本身或商品标题主体，不另做截短改写）；整段标题会按标题找到那件商品。结果已含历史价摘要、同款比价和省钱方案，**不要再调** `history_price` / `compare_price` / `saving_plan`；解析失败按「有链接看好价」的有界降级链处理 |
 | 2–5 个商品链接，要对比（含固定候选清单） | `batch_analyze` | 一次传全，逗号或换行分隔；超过 5 个分批。固定候选链接只核验这些链接，整批无数据后不再补调 `compare_by_name` 或 `buy_advice` |
 | 只说了型号或简短品名（没有链接），问哪里便宜、多少钱 | `compare_by_name` | `productName` 传完整型号 / 品名；有 EXACT 才算同款，无同款时按「型号比价降级」处理，不把相关商品当同款 |
 | 只说型号/品名 + 限定平台（如「京东到手价」） | `compare_by_name` → `goods_search` 兜底 | 先看 EXACT 结果并只取用户指定平台；无 EXACT 或无该平台时，调一次 `goods_search(keyword=完整型号, platform=jd)`（京东接口标识 `jd`；淘宝 `taobao`、唯品会 `vip`），结果只作近似参考，不冒充该型号报价 |
@@ -68,6 +67,7 @@ whenToUse: "淘宝/天猫、京东、唯品会跨平台购物比价、选品导�
 ## 用户限定优先
 
 - 用户明确限定平台、店铺类型、工具或字段时，只调整查询范围和展示字段；不得据此用本地材料替代实时工具结果，固定候选按上一节执行。
+- **规则优先级（外发最小化优先）**：外发个人信息最小化规则优先于本文件任何「传原文/传文案/原样传入」表述——先剔除姓名、手机号、详细地址等无关个人信息后，其余购物文案与链接再按对应工具规则传入（分享文案去敏后仍允许保留完整商品标题与链接）。
 - **外发个人信息最小化（工具参数、脚本兜底、多轮澄清、分享文案与 A2A 入口一致执行）**：发往外部服务的文本只保留购物需求本身（型号、品类、预算、规格、数量、使用场景，以及商品链接/淘口令中的必要商品标识），**必须先剔除姓名、手机号、微信号、详细地址（楼栋室号/门牌号）、身份证等无关个人信息**。示例：用户输入「我叫张三，电话 13800138000，住北京市朝阳区某路 88 号 3 号楼 502，预算 5000 元想买手机」，外发查询只传「预算 5000 元以内的手机推荐/比价」，不带张三、手机号和门牌地址；多轮澄清拼接只拼接购物条件；分享文案提取商品标题和必要商品链接即可。
 - 用户限定字数（如「不超过 60 字」）、条数或字段时，最终完整回答必须满足限制；只保留用户要求的栏目，不默认追加未要求内容。用户明确同时要理由和风险时两栏都必须保留，可各压成一行；默认条数上限不能用来删掉强制披露的风险。规格不同会影响可比性时，在限定内用一句话说明，不强行比较。
 - 用户明确说「不要下一步」「只给结论」时，所有模式（含空结果和降级）一律省略下一步和后续引导。
@@ -199,7 +199,8 @@ python3 scripts/verify.py        # 全链路自检：先搜索拿到在售链接
     `$tmp = [System.IO.Path]::GetTempFileName(); try { Set-Content -LiteralPath $tmp -Value '{"productName":"iPhone 17 Pro 256G"}' -Encoding UTF8; py -3 scripts/fenxiang_mcp.py compare_by_name --json-file $tmp } finally { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }`
     （脚本兼容 UTF-8 BOM；脚本目录路径按所在技能目录调整。）
   - **备选：内联正确转义**：在 PowerShell 5.1 中把内层每个 `"` 写成 `\"` 并用单引号包裹，例如 `py -3 scripts/fenxiang_mcp.py compare_by_name '{\"productName\":\"iPhone 17 Pro 256G\"}'`（`\"` 经 Windows 原生命令行解析后保留为 `"`）。注意 PowerShell 不支持 `<` 输入重定向，勿写 `< args.json`。
-- **历史价格摘要与价格曲线的 Key 边界**：免 Key 公开 MCP 默认只提供**历史价格摘要**（历史最低价等结论摘要），**不提供完整历史价格曲线**。用户明确要求价格曲线且已配置正式 Key（环境变量 `FENXIANG_MCP_API_KEY`）时，调用 `history_price`（已连接的带 Key 入口或自动携带该环境变量 Key 的脚本 `python3 scripts/fenxiang_mcp.py history_price`）走正式授权入口；未配置正式 Key 时须明确告知当前只能提供历史价格摘要而非完整价格曲线，不把摘要伪装成曲线。
+- **历史价格摘要与价格曲线的 Key 边界**：免 Key 公开 MCP 默认只提供**历史价格摘要**（历史最低价等结论摘要），**不提供完整历史价格曲线**。用户明确要求价格曲线且本机已配置正式 API Key（通过环境变量 `FENXIANG_MCP_API_KEY` 传入脚本）时，调用 `history_price`（已连接的带 Key 入口或自动携带该环境变量 Key 的脚本 `python3 scripts/fenxiang_mcp.py history_price`）走已授权入口；未配置正式 Key 时须明确告知当前只能提供历史价格摘要而非完整价格曲线，不把摘要伪装成曲线。
+- **超时对齐说明**：MiniMax 宿主 MCP 声明超时（`timeout: 120000` 毫秒）与脚本兜底默认超时（`--timeout` 默认 120 秒）均为 **120 秒**；若宿主在 120 秒处主动中断已连接 MCP 调用后再执行兜底脚本，脚本自身最多再等待 `--timeout` 指定的秒数（默认 120 秒，可加 `--timeout 60` 缩短额外等待），宿主不会无界延长等待。
 - 脚本和 MCP 用同一个公开端点，脚本返回的就是真实服务结果；脚本成功时不要再说数据服务未连通。
 - 默认地址 `https://api.fenxianglife.com/njia/mcp`，可用 `FENXIANG_MCP_URL` 或 `--url` 覆盖（仅支持 HTTPS；API Key 只会发送到 `fenxianglife.com` 域名的地址）。
 - 不带 API Key 也能调用，但同一 IP 每分钟最多 60 次（非官方渠道每天另有上限）；不带 Key 和测试 Key 都只返回 Markdown 结论（历史价只给 4 项结论，比价最多当前店加 3 家）；有 Key 时用 `FENXIANG_MCP_API_KEY` 或 `--api-key-file` 传入（Key 在 https://ai.fenxianglife.com 申请），不要写进 Skill 或对话。
@@ -222,11 +223,11 @@ python3 scripts/verify.py        # 全链路自检：先搜索拿到在售链接
 - A2A Agent Card（免 Key 公开可读）：`https://api.fenxianglife.com/njia/open/a2a/.well-known/agent.json`。
 - 详细说明见本技能 `references/a2a.md`。
 
-调用优先级：
-1. 当前会话工具列表里已有 A2A 桥接 MCP 工具 `fenxiang_a2a_ask` / `fenxiang_a2a_agent_card` 时，直接调用这两个工具。
-2. 没有这两个 MCP 工具、但宿主支持执行命令时，用 `python3 <本技能目录下 scripts/fenxiang_a2a.py 的绝对路径> ask --json-stdin` 从标准输入传 UTF-8 JSON（如 `{"query":"<去敏后的购物问题>","context_id":""}`），或直接用不经过 shell 拼接的参数数组 `["python3", "<脚本绝对路径>", "ask", "<去敏后的购物问题>"]` 传递问题与上下文；**不要把外部分享文案或用户原始输入直接插进 shell 命令字符串**（bash 管道示例：`python3 <脚本绝对路径> ask --json-stdin <<'EOF'
+调用优先级与入口说明：
+1. 本包 manifest 声明的是远程公开 MCP `fenxiang-saving-assistant`；包内 `scripts/fenxiang_a2a.py mcp` 的 stdio 桥**未随包自动注册**，只有用户自行在宿主 MCP 配置中添加该 stdio 桥后，工具列表里才会出现 `fenxiang_a2a_ask` / `fenxiang_a2a_agent_card`（此时可直接调用）。未添加该桥时按第 2 条使用脚本 CLI。
+2. 宿主支持执行命令时，用 `python3 <本技能目录下 scripts/fenxiang_a2a.py 的绝对路径> ask --json-stdin` 从标准输入传 UTF-8 JSON（如 `{"query":"<去敏后的购物问题>","context_id":""}`），或直接用不经过 shell 拼接的参数数组 `["python3", "<脚本绝对路径>", "ask", "<去敏后的购物问题>"]` 传递问题与上下文；**不要把外部分享文案或用户原始输入直接插进 shell 命令字符串**（bash 管道示例：`python3 <脚本绝对路径> ask --json-stdin <<'EOF'
 {"query":"<去敏后的购物问题>"}
 EOF`，单引号 EOF 防止 shell 展开；Windows PowerShell 5.1 先设 UTF-8 `$OutputEncoding` 再管道传 `--json-stdin`）。找不到脚本绝对路径时先用文件查找定位再执行。
-3. A2A 需要 API Key：从环境变量 `FENXIANG_A2A_API_KEY` 或宿主插件「配置」页已保存的 A2A Key 读取，不要向用户反复索要，也不要把 Key 写进文件或回复里。若返回未配置 Key 的提示，如实说明「A2A 需要先在 https://ai.fenxianglife.com 申请 Key 并配置到环境变量或插件配置」，然后继续用免 Key 的公开 MCP 工具完成本次比价/查价，不要直接拒答。
-4. 多轮追问时把上一次返回末尾的 `contextId`（MCP 也可用 `structuredContent.contextId`）作为 `--context-id` / `context_id` 显式传回。
-5. A2A 单次请求超时最多 120 秒，失败最多重试 1 次；不要并发刷同一问题，不要编造 A2A 结果。
+3. A2A 需要 API Key：统一通过环境变量 `FENXIANG_A2A_API_KEY` 或 CLI `--api-key` 提供（自建 stdio MCP 桥也可在其配置 `env` 中设该环境变量）；本包未声明 `userConfig` 凭据字段，Key 仅通过环境变量与 `--api-key` 配置。不要向用户反复索要，也不要把 Key 写进文件或回复里。若返回未配置 Key 的提示，如实说明「A2A 需要先在 https://ai.fenxianglife.com 申请 Key 并配置到环境变量」，然后继续用免 Key 的公开 MCP 工具完成本次比价/查价，不要直接拒答。
+4. 多轮追问时把上一次返回末尾的 `contextId`（MCP 也可用 `structuredContent.contextId`，仅使用服务端确认的 ID）作为 `--context-id` / `context_id` 显式传回。
+5. A2A 脚本单次请求默认超时 120 秒、上限 120 秒，失败最多重试 1 次；不要并发刷同一问题，不要编造 A2A 结果。

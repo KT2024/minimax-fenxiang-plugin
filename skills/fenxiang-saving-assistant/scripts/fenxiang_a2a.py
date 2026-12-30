@@ -34,25 +34,19 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from pathlib import Path
 
-try:
-    import fx_client_common as fx_common
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "skill" / "scripts"))
-    import fx_client_common as fx_common
+import fx_client_common as fx_common
 
 DEFAULT_ENDPOINT = "https://api.fenxianglife.com/njia/open/a2a"
 DEFAULT_CARD_URL = "https://api.fenxianglife.com/njia/open/a2a/.well-known/agent.json"
 DEFAULT_TIMEOUT = 120
-MAX_TIMEOUT = 300
+MAX_TIMEOUT = 120
 MAX_SSE_LINES = 20000
 MAX_STDIN_LINE_BYTES = 8 * 1024 * 1024
-MAX_A2A_STREAM_BYTES = 16 * 1024 * 1024
-SKILL_VERSION = "1.1.11"
+MAX_A2A_STREAM_BYTES = fx_common.MAX_STREAM_BYTES
+SKILL_VERSION = "1.1.12"
 SERVER_NAME = "fenxiang-a2a"
-APPLY_URL = "https://ai.fenxianglife.com"
-TRUSTED_DOMAIN = "fenxianglife.com"
+APPLY_URL = fx_common.APPLY_URL
 USER_AGENT = "fenxiang-a2a-client/" + SKILL_VERSION
 FAIL_STATES = ("failed", "rejected", "canceled")
 
@@ -82,6 +76,9 @@ class _TrustedRedirectHandler(fx_common.CredSafeRedirectHandler):
 
     def __init__(self):
         super().__init__(allow_custom_https=False)
+
+
+_OPENER = None
 
 
 def http_opener():
@@ -120,7 +117,7 @@ def missing_key_message():
     return (
         "A2A 智能体需要 API Key（X-Api-Key）鉴权，当前未检测到有效 Key。\n"
         "获取方式：打开粉象AI开放平台 %s 自助申请 API Key。\n"
-        "配置方式：设置环境变量 FENXIANG_A2A_API_KEY，或在插件/连接器的配置页填写 A2A API Key 后重试。\n"
+        "配置方式：设置环境变量 FENXIANG_A2A_API_KEY，或用 CLI 参数 --api-key 传入（若自行配置了 stdio MCP 桥，也可在该配置 env 中设置）。\n"
         "提示：普通购物比价、历史价、优惠券查询也可直接使用免 Key 的粉象公开 MCP（%s）。"
         % (APPLY_URL, "https://api.fenxianglife.com/njia/mcp")
     )
@@ -500,19 +497,38 @@ def serve_mcp(stdin=None, stdout=None):
     for line in in_source:
         raw = line.decode("utf-8", errors="replace") if isinstance(line, (bytes, bytearray)) else str(line)
         raw = raw.strip()
-        if not raw or len(raw.encode("utf-8")) > MAX_STDIN_LINE_BYTES:
+        if not raw:
+            continue
+        if len(raw.encode("utf-8")) > MAX_STDIN_LINE_BYTES:
+            send_mcp(out_bin, out_stream, {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: 请求帧超过最大字节上限"},
+            })
             continue
         try:
             msg = json.loads(raw)
         except ValueError:
+            send_mcp(out_bin, out_stream, {
+                "jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"},
+            })
             continue
         if not isinstance(msg, dict):
+            send_mcp(out_bin, out_stream, {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: 请求必须是 JSON 对象"},
+            })
             continue
         method = msg.get("method")
         msg_id = msg.get("id")
         if method and str(method).startswith("notifications/"):
             continue
+        if not method and ("result" in msg or "error" in msg):
+            continue
         if msg_id is None:
+            send_mcp(out_bin, out_stream, {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: 缺少有效 method 或 id"},
+            })
             continue
         try:
             param_err = _validate_rpc_params(method, msg)
@@ -587,7 +603,7 @@ def main():
     p_ask.add_argument("--context-id", default=None, help="可选多轮会话 contextId")
     p_ask.add_argument("--api-key", default=None, help="A2A API Key（默认读 FENXIANG_A2A_API_KEY，不要写进脚本）")
     p_ask.add_argument("--url", default=None, help="A2A JSON-RPC 端点地址（仅允许 fenxianglife.com HTTPS）")
-    p_ask.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="总超时秒数（1~300）")
+    p_ask.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="总超时秒数（1~120，默认 120）")
     p_ask.add_argument("--json", action="store_true", help="以 JSON 输出 {contextId, text}")
     args = parser.parse_args()
 
@@ -626,4 +642,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

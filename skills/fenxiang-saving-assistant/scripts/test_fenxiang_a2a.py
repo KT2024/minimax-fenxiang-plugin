@@ -23,8 +23,9 @@ from unittest import mock
 SCRIPT_DIR = str(Path(__file__).resolve().parent)
 sys.path.insert(0, SCRIPT_DIR)
 _REPO_SKILL_SCRIPTS = Path(__file__).resolve().parents[2] / "skill" / "scripts"
-if not (Path(SCRIPT_DIR) / "fenxiang_mcp.py").is_file() and _REPO_SKILL_SCRIPTS.is_dir():
+if not (Path(SCRIPT_DIR) / "fx_client_common.py").is_file() and _REPO_SKILL_SCRIPTS.is_dir():
     sys.path.insert(0, str(_REPO_SKILL_SCRIPTS))
+assert (Path(sys.path[0]) / "fx_client_common.py").is_file() or (Path(sys.path[1]) / "fx_client_common.py").is_file(), "fx_client_common.py 必须在加载目录中存在"
 
 import fenxiang_a2a as a2a  # noqa: E402
 import fenxiang_mcp as mcp  # noqa: E402
@@ -98,6 +99,8 @@ class FenxiangA2ATests(unittest.TestCase):
         # 子进程级：强制 PYTHONIOENCODING=cp1252 与 LC_ALL=C 也不破坏 UTF-8 stdio
         script_path = str(Path(SCRIPT_DIR) / "fenxiang_a2a.py")
         env = dict(os.environ, PYTHONIOENCODING="cp1252", LC_ALL="C")
+        _common_dir = str(Path(fx_common.__file__).resolve().parent)
+        env["PYTHONPATH"] = _common_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         env.pop("FENXIANG_A2A_API_KEY", None)
         req_bytes = (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                                  "params": {"protocolVersion": "2025-06-18"}}, ensure_ascii=False) + "\n").encode("utf-8")
@@ -913,7 +916,7 @@ class MiniMax510ReviewTests(unittest.TestCase):
         payload = {"query": "iPhone $(touch /tmp/should_not_exist_fx) `whoami` ; 真实需求"}
         runner = (
             "import sys\n"
-            "sys.path[:0] = [%r, %r]\n"
+            "sys.path[:0] = [%r, %r, %r]\n"
             "import fenxiang_a2a as a\n"
             "captured = {}\n"
             "def fake_ask(q, context_id=None, api_key=None, timeout=0, url=None):\n"
@@ -923,7 +926,7 @@ class MiniMax510ReviewTests(unittest.TestCase):
             "sys.argv = ['fenxiang_a2a.py', 'ask', '--json-stdin']\n"
             "a.main()\n"
             "print('CAPTURED_JSON:' + __import__('json').dumps(captured, ensure_ascii=False))\n"
-        ) % (SCRIPT_DIR, str(Path(a2a.__file__).resolve().parent))
+        ) % (SCRIPT_DIR, str(Path(a2a.__file__).resolve().parent), str(Path(fx_common.__file__).resolve().parent))
         proc = subprocess.run([sys.executable, "-c", runner], input=json.dumps(payload).encode("utf-8"), capture_output=True, timeout=20)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         line = [l for l in proc.stdout.decode("utf-8").splitlines() if l.startswith("CAPTURED_JSON:")][0]
@@ -970,6 +973,139 @@ class MiniMax510ReviewTests(unittest.TestCase):
         self.assertIn("完整历史价格曲线", text)
         self.assertIn("正式 Key", text)
         self.assertNotIn('$env:TEMP\\fx-args.json', text)
+
+
+def _locate_rel(parts):
+    """从当前测试目录逐级向上查找相对路径文件，源码布局与包布局通用。"""
+    cur = Path(__file__).resolve().parent
+    for _ in range(6):
+        cand = cur.joinpath(*parts)
+        if cand.exists():
+            return cand
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+class MiniMax511ReviewTests(unittest.TestCase):
+    def test_1_real_http_opener_and_fetch_card_no_nameerror_without_mocking_opener_func(self):
+        import ssl as _ssl
+        orig = getattr(a2a, "_OPENER", None)
+        a2a._OPENER = None
+        try:
+            # 完全不 mock http_opener：直接执行真实函数体
+            opener = a2a.http_opener()
+            self.assertIsInstance(opener, urllib.request.OpenerDirector)
+            self.assertIs(opener, a2a.http_opener(), "http_opener 缓存应返回同一实例")
+            self.assertTrue(any(isinstance(h, a2a._TrustedRedirectHandler) for h in opener.handlers))
+            https_handlers = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler)]
+            self.assertTrue(https_handlers)
+            ctx = getattr(https_handlers[0], '_context', None) or getattr(https_handlers[0], 'context', None)
+            self.assertIsNotNone(ctx)
+            self.assertTrue(ctx.check_hostname)
+            self.assertEqual(ctx.verify_mode, _ssl.CERT_REQUIRED)
+
+            # fetch_agent_card 只桩最底层 OpenerDirector.open transport，走真实 http_opener + build_opener 路径
+            fake_card = {"protocolVersion": "0.2.6", "name": "粉象购物省钱管家"}
+            fake_resp = FakeStreamResponse(json.dumps(fake_card).encode("utf-8"), "application/json")
+            a2a._OPENER = None
+            with mock.patch.object(urllib.request.OpenerDirector, "open", return_value=fake_resp) as m_open:
+                card = a2a.fetch_agent_card(timeout=10)
+            self.assertEqual(card["name"], "粉象购物省钱管家")
+            self.assertTrue(m_open.called)
+        finally:
+            a2a._OPENER = orig
+
+    def test_2_timeout_unified_120s_and_mcp_timeout_alignment(self):
+        self.assertEqual(a2a.DEFAULT_TIMEOUT, 120)
+        self.assertEqual(a2a.MAX_TIMEOUT, 120)
+        captured = {}
+        ok_payload = json.dumps({"jsonrpc": "2.0", "result": {"kind": "message", "parts": [{"text": "ok"}]}}).encode()
+        with mock.patch.dict(os.environ, {"FENXIANG_A2A_API_KEY": "dummy-offline-key"}):
+            def fake_open_bounded(open_fn, request, deadline):
+                captured["remaining"] = deadline - time.monotonic()
+                return FakeStreamResponse(ok_payload, "application/json")
+            with mock.patch.object(a2a.fx_common, "open_with_deadline", side_effect=fake_open_bounded):
+                a2a.ask_a2a("超时对齐", timeout=300)
+        self.assertLessEqual(captured["remaining"], 120.0)
+        self.assertGreater(captured["remaining"], 110.0)
+
+        sp = _locate_rel(("skill", "SKILL.md")) or (Path(SCRIPT_DIR).parent / "SKILL.md")
+        if sp and sp.is_file():
+            self.assertNotIn("300 秒", sp.read_text(encoding="utf-8"))
+        mj = _locate_rel(("fenxiang.mcp.json",))
+        if mj is not None:
+            self.assertEqual(json.loads(mj.read_text(encoding="utf-8"))["mcpServers"]["fenxiang-saving-assistant"]["timeout"], 120000)
+
+    def test_3_frontmatter_and_missing_key_no_config_page_misleading(self):
+        self.assertNotIn("配置页", a2a.missing_key_message())
+        self.assertIn("FENXIANG_A2A_API_KEY", a2a.missing_key_message())
+        stext = (Path(SCRIPT_DIR).parent / "SKILL.md").read_text(encoding="utf-8") if (Path(SCRIPT_DIR).parent / "SKILL.md").is_file() else _locate_rel(("skill", "SKILL.md")).read_text(encoding="utf-8")
+        self.assertNotIn("宿主插件「配置」页已保存", stext)
+        ap = (Path(SCRIPT_DIR).parent / "references" / "a2a.md") if (Path(SCRIPT_DIR).parent / "references" / "a2a.md").is_file() else _locate_rel(("open_channels", "references", "a2a.md"))
+        if ap and ap.is_file():
+            atext = ap.read_text(encoding="utf-8")
+            self.assertNotIn("配置页", atext)
+            self.assertNotIn("300 秒", atext)
+
+    def test_5_constants_dedup_version_binding_and_same_import_style(self):
+        self.assertFalse(hasattr(mcp, "TRUSTED_DOMAIN"))
+        self.assertFalse(hasattr(a2a, "TRUSTED_DOMAIN"))
+        self.assertEqual(mcp.APPLY_URL, fx_common.APPLY_URL)
+        self.assertEqual(a2a.APPLY_URL, fx_common.APPLY_URL)
+        self.assertEqual(mcp.MAX_MCP_STREAM_BYTES, fx_common.MAX_STREAM_BYTES)
+        self.assertEqual(a2a.MAX_A2A_STREAM_BYTES, fx_common.MAX_STREAM_BYTES)
+        self.assertIn("import fx_client_common as fx_common", Path(a2a.__file__).read_text(encoding="utf-8"))
+        self.assertIn("import fx_client_common as fx_common", Path(mcp.__file__).read_text(encoding="utf-8"))
+        self.assertNotIn('parents[2] / "skill" / "scripts"', Path(a2a.__file__).read_text(encoding="utf-8"))
+        manifest_path = _locate_rel((".minimax-plugin", "plugin.json"))
+        if manifest_path is not None:
+            ver = json.loads(manifest_path.read_text(encoding="utf-8"))["version"]
+            self.assertEqual(a2a.SKILL_VERSION, ver)
+            self.assertEqual(mcp.SKILL_VERSION, ver)
+        else:
+            oc_src = _locate_rel(("packaging", "open_channels.py"))
+            import re as _re
+            m = _re.search(r'^OPEN_PACKAGE_VERSION = "([^"]+)"', oc_src.read_text(encoding="utf-8"), _re.M)
+            self.assertIsNotNone(m)
+            self.assertEqual(a2a.SKILL_VERSION, m.group(1))
+
+    def test_6_chunked_bounded_read_never_unbounded_single_line(self):
+        class LongLineStream:
+            def __init__(self):
+                self.sent = 0
+                self.sizes = []
+            def read1(self, size=-1):
+                self.sizes.append(size)
+                self.sent += size
+                return b"x" * size
+            def close(self):
+                pass
+        s = LongLineStream()
+        with self.assertRaises(fx_common.StreamProtocolError):
+            fx_common.read_body_bounded(s, time.monotonic() + 10, max_bytes=1024 * 1024)
+        self.assertLessEqual(s.sent, 1024 * 1024 + 65536)
+        self.assertTrue(all(sz <= 65536 for sz in s.sizes))
+
+    def test_7_docs_priority_examples_and_no_whenToUse_in_frontmatter(self):
+        pkg_oc = _locate_rel(("packaging", "open_channels.py"))
+        oc_text = pkg_oc.read_text(encoding="utf-8") if pkg_oc else ""
+        pkg_skill = Path(SCRIPT_DIR).parent / "SKILL.md"
+        skill_src = _locate_rel(("skill", "SKILL.md"))
+        stext = (pkg_skill if pkg_skill.is_file() else skill_src).read_text(encoding="utf-8")
+        self.assertIn("规则优先级（外发最小化优先）", stext)
+        self.assertIn("超时对齐说明", stext)
+        ex_p = (pkg_skill.parent / "references" / "examples.md") if (pkg_skill.parent / "references" / "examples.md").is_file() else _locate_rel(("skill", "references", "examples.md"))
+        etext = ex_p.read_text(encoding="utf-8")
+        self.assertIn("风险：工具未返回可核实风险项", etext)
+        self.assertNotIn("风险：规格 / 版本需核对", etext)
+        self.assertIn("先按外发个人信息最小化", etext)
+        if pkg_skill.is_file() and pkg_skill.read_text(encoding="utf-8").startswith("---"):
+            fm = pkg_skill.read_text(encoding="utf-8").split("---", 2)[1]
+            self.assertNotIn("whenToUse", fm)
+        elif oc_text:
+            self.assertNotIn('"whenToUse: " + common.yaml_scalar', oc_text)
 
 
 if __name__ == "__main__":

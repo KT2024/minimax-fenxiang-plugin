@@ -15,7 +15,10 @@ import urllib.parse
 import urllib.request
 
 TRUSTED_DOMAIN = "fenxianglife.com"
-DEFAULT_MAX_STREAM_BYTES = 16 * 1024 * 1024
+APPLY_URL = "https://ai.fenxianglife.com"
+MAX_STREAM_BYTES = 16 * 1024 * 1024
+DEFAULT_MAX_STREAM_BYTES = MAX_STREAM_BYTES
+READ_CHUNK_BYTES = 65536
 
 
 class StreamBudgetError(RuntimeError):
@@ -183,42 +186,52 @@ def open_with_deadline(opener_open, request, deadline):
     return item
 
 
-def _read_raw_lines(response):
-    """兼容 HTTPResponse（readline/iter）与仅提供 read(n) 的响应流，统一产出原始行。"""
+def _read_raw_chunks(response, chunk_size=READ_CHUNK_BYTES):
+    """单次最多读 chunk_size 的有界块：优先 read1（SSE 不凑满块阻塞）或 readline(size)，绝不无界整行入内存。"""
+    if hasattr(response, "read1"):
+        while True:
+            chunk = response.read1(chunk_size)
+            if not chunk:
+                break
+            yield chunk[:chunk_size] if len(chunk) > chunk_size else chunk
+        return
     if hasattr(response, "readline"):
         while True:
-            line = response.readline()
+            try:
+                line = response.readline(chunk_size)
+            except TypeError:
+                line = response.readline()
             if not line:
                 break
-            yield line
+            for i in range(0, len(line), chunk_size):
+                yield line[i:i + chunk_size]
         return
     if hasattr(response, "__iter__"):
         for line in response:
-            yield line
+            for i in range(0, len(line), chunk_size):
+                yield line[i:i + chunk_size]
         return
-    buf = ""
     while True:
-        chunk = response.read(65536)
+        chunk = response.read(chunk_size)
         if not chunk:
             break
-        buf += chunk.decode("utf-8", errors="replace") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
-        while "\n" in buf:
-            line, buf = buf.split("\n", 1)
-            yield line + "\n"
-    if buf:
-        yield buf
+        yield chunk
 
 
 def iter_lines_bounded(response, deadline, max_bytes=DEFAULT_MAX_STREAM_BYTES):
-    """有界逐行读取（生成器）：消费方用 with contextlib.closing 包住，退出时统一负责一次关闭。"""
+    """有界逐行读取（生成器）：底层按块读取并在累计字节超 max_bytes 时立即抛错，退出时单次关闭。"""
     q = queue_mod.Queue(maxsize=256)
 
     def _reader():
+        produced_bytes = 0
         try:
-            for raw in _read_raw_lines(response):
+            for chunk in _read_raw_chunks(response):
+                produced_bytes += len(chunk) if isinstance(chunk, (bytes, bytearray)) else len(str(chunk).encode("utf-8"))
                 try:
-                    q.put(raw, timeout=5)
+                    q.put(chunk, timeout=5)
                 except queue_mod.Full:
+                    break
+                if produced_bytes > max_bytes:
                     break
         except Exception:
             pass
@@ -231,6 +244,7 @@ def iter_lines_bounded(response, deadline, max_bytes=DEFAULT_MAX_STREAM_BYTES):
     reader = threading.Thread(target=_reader, daemon=True)
     reader.start()
     total_bytes = 0
+    pending = ""
     try:
         while True:
             remaining = deadline - time.monotonic()
@@ -241,11 +255,16 @@ def iter_lines_bounded(response, deadline, max_bytes=DEFAULT_MAX_STREAM_BYTES):
             except queue_mod.Empty:
                 raise StreamBudgetError("响应读取超出总时间预算")
             if raw is None:
+                if pending:
+                    yield pending
                 break
             total_bytes += len(raw) if isinstance(raw, (bytes, bytearray)) else len(str(raw).encode("utf-8"))
             if total_bytes > max_bytes:
                 raise StreamProtocolError("响应累计字节超过上限")
-            yield raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            pending += raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            while "\n" in pending:
+                line, pending = pending.split("\n", 1)
+                yield line + "\n"
     finally:
         if reader.is_alive():
             abort_blocking_io(response)

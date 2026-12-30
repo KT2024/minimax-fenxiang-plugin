@@ -31,20 +31,19 @@ import urllib.request
 
 import fx_client_common as fx_common
 
-MAX_MCP_STREAM_BYTES = 16 * 1024 * 1024
+MAX_MCP_STREAM_BYTES = fx_common.MAX_STREAM_BYTES
 DEFAULT_URL = "https://api.fenxianglife.com/njia/mcp"
 # 渠道包打包时由 build.py 写入（需求 CALL-20）：WorkBuddy、豆包的包分别是 workbuddy、doubao，GitHub 的为空；
 # 也可以用环境变量 FENXIANG_MCP_CHANNEL 指定。请求地址带上 ?channel=，服务端才认得出官方渠道
 DEFAULT_CHANNEL = ""
-SKILL_VERSION = "1.1.11"
+SKILL_VERSION = "1.1.12"
 USER_AGENT = "fenxiang-saving-assistant-skill/" + SKILL_VERSION
-APPLY_URL = "https://ai.fenxianglife.com"
+APPLY_URL = fx_common.APPLY_URL
 TOOLS = (
     "buy_advice", "batch_analyze", "compare_by_name", "recommend_goods",
     "goods_search", "history_price", "compare_price", "saving_plan", "waimai_coupon",
 )
 META_COMMANDS = ("tools/list", "tools_list", "list", "prompts/list", "prompts_list", "initialize")
-TRUSTED_DOMAIN = "fenxianglife.com"
 
 
 class McpError(RuntimeError):

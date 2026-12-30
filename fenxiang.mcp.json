@@ -4,8 +4,8 @@
     "fenxiang-saving-assistant": {
       "type": "streamable-http",
       "url": "https://api.fenxianglife.com/njia/mcp",
-      "description": "粉象购物省钱管家公开 MCP：多平台比价、历史价格、优惠券、推荐与省钱方案（只读，免 Key）",
-      "timeout": 60000
+      "description": "粉象购物省钱管家公开 MCP：多平台比价、历史价格摘要、优惠券、推荐与省钱方案（只读，免 Key；完整价格曲线需正式 Key）",
+      "timeout": 120000
     }
   }
 }

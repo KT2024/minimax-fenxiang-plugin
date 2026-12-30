@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "fenxiang-saving-assistant",
   "displayName": "粉象购物省钱管家",
-  "version": "1.1.11",
+  "version": "1.1.12",
   "description": "淘宝、天猫、京东、唯品会购物比价、选品导购与省钱助手：多平台同款比价、历史价格摘要、优惠券与省钱买法查询、按预算挑好物。（默认免 Key 提供历史价格摘要；完整历史价格曲线需配置开放平台正式 Key。）",
   "author": "粉象生活",
   "icon": "icon.png",

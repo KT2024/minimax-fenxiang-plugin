@@ -14,10 +14,12 @@
 1. 打开粉象AI开放平台 `https://ai.fenxianglife.com` 自助申请 API Key。
 2. 不要把 Key 写进公开仓库、插件包或聊天记录。按所用宿主选择安全配置方式：
    - 环境变量：设置 `FENXIANG_A2A_API_KEY=<你的 Key>`；
-   - 插件界面配置：ZCode 等支持 `userConfig` 的宿主在插件详情「配置」页的密码框填写「A2A API Key」并保存；
    - CLI 单次调用：`--api-key` 参数（仅限本机交互终端，注意 shell 历史记录）。
+   - 说明：配置方式仅以上两种（及用户自建 stdio MCP 配置 `env` 中设置该环境变量）；若宿主插件包 manifest 显式声明了 `userConfig` 凭据字段（如 ZCode 插件包）可由宿主注入该环境变量；未声明 `userConfig` 的包（如 MiniMax 插件包）仅使用上述环境变量或 `--api-key`。
 
-## 方式一：MCP stdio 桥（宿主只支持 MCP 工具时）
+## 方式一：MCP stdio 桥（用户自行在宿主 MCP 配置中添加本脚本后可用）
+
+> 注意：本包 manifest 未随包自动注册此 stdio MCP 桥。只有用户在自己的宿主 MCP 配置中手动添加了下方 `command`/`args`/`env` 配置后，宿主工具列表才会出现 `fenxiang_a2a_ask` 与 `fenxiang_a2a_agent_card`；未添加时请用方式二 CLI 调用。
 
 包内脚本 `fenxiang_a2a.py mcp` 是一个标准 MCP stdio 服务器，把 A2A 智能体封装成两个 MCP 工具：
 
@@ -58,7 +60,7 @@ EOF
 
 注意：
 
-- A2A 由大模型生成自然语言与 Markdown 表格结论，单次请求通常 5~30 秒返回；脚本单次总超时上限 300 秒，无无限重试。
+- A2A 由大模型生成自然语言与 Markdown 表格结论，单次请求通常 5~30 秒返回；脚本 `--timeout` 默认 120 秒、上限 120 秒（与宿主 MCP 声明超时一致），无无限重试。
 - A2A 是只读咨询与导购，不下单、不支付、不查询个人订单与售后。
 - 未配置 Key 时 A2A 会明确返回未配置提示（不会伪造结果）；此时请优先使用免 Key 的公开 MCP 工具完成比价与选品。
 
